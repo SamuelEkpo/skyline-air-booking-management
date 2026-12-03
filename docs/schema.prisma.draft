@@ -1,0 +1,128 @@
+// Skyline Air — DRAFT Prisma schema (Phase 1 design)
+// Status: Proposal for Samuel's review. Not yet a live Prisma project file.
+// In Phase 2 this is promoted to prisma/schema.prisma.
+// See docs/database-design.md for rationale per model and field.
+//
+// Production target per README: PostgreSQL.
+// (If local development uses a different datasource, that change belongs in
+//  the Phase 2 build notes, not in this design draft.)
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  PASSENGER
+  ADMIN
+}
+
+enum FlightStatus {
+  SCHEDULED
+  DELAYED
+  CANCELLED
+  DEPARTED
+  ARRIVED
+}
+
+enum BookingStatus {
+  PENDING
+  CONFIRMED
+  CANCELLED
+}
+
+enum PaymentStatus {
+  PENDING
+  PAID
+  FAILED
+  REFUNDED
+}
+
+/// Passenger record in the MVP; becomes the account record when auth is
+/// added later (a passwordHash field is the expected later addition).
+model User {
+  id        String   @id @default(uuid())
+  firstName String
+  lastName  String
+  email     String   @unique
+  phone     String?
+  role      UserRole @default(PASSENGER)
+
+  bookings Booking[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+/// A single scheduled, searchable, bookable flight.
+/// Duration is derived from departureAt/arrivalAt, not stored.
+model Flight {
+  id             String       @id @default(uuid())
+  flightNumber   String
+  airline        String
+  origin         String
+  destination    String
+  departureAt    DateTime
+  arrivalAt      DateTime
+  price          Decimal      @db.Decimal(10, 2)
+  currency       String
+  totalSeats     Int
+  availableSeats Int
+  status         FlightStatus @default(SCHEDULED)
+
+  bookings Booking[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([origin, destination, departureAt])
+}
+
+/// One booking = `seats` seats on one Flight for one lead passenger (User).
+/// `reference` is the public booking reference, format SKY-XXXXXX
+/// (prefix "SKY-" + 6 uppercase alphanumeric characters), unique, never reused.
+/// totalAmount/currency are a fare snapshot taken at creation time.
+model Booking {
+  id          String        @id @default(uuid())
+  reference   String        @unique
+  userId      String
+  flightId    String
+  seats       Int
+  totalAmount Decimal       @db.Decimal(10, 2)
+  currency    String
+  status      BookingStatus @default(PENDING)
+
+  user     User      @relation(fields: [userId], references: [id])
+  flight   Flight    @relation(fields: [flightId], references: [id])
+  payments Payment[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+  @@index([flightId])
+}
+
+/// Modelled for later (README Phase 5) — NOT built in the MVP.
+/// No gateway is integrated yet; provider/providerReference stay null
+/// until a gateway is selected during implementation (per README).
+model Payment {
+  id                String        @id @default(uuid())
+  bookingId         String
+  amount            Decimal       @db.Decimal(10, 2)
+  currency          String
+  status            PaymentStatus @default(PENDING)
+  provider          String?
+  providerReference String?
+
+  booking Booking @relation(fields: [bookingId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([bookingId])
+}

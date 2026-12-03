@@ -1,0 +1,95 @@
+// Skyline Air — Prisma schema (Phase 2, local development)
+//
+// This is the Phase 1 design (docs/schema.prisma.draft) promoted to a real
+// schema, with TWO deliberate local-dev adaptations for SQLite, which Prisma's
+// SQLite connector does not support natively:
+//   1. Enums -> String fields with the same values/defaults
+//      (UserRole, FlightStatus, BookingStatus, PaymentStatus in the design).
+//   2. Decimal money -> Float (price, totalAmount, amount).
+// Production target per README is PostgreSQL: when DATABASE_URL points at
+// Postgres, restore the design schema (enums + Decimal) from
+// docs/schema.prisma.draft. See docs/BUILD_NOTES.md.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id        String   @id @default(uuid())
+  firstName String
+  lastName  String
+  email     String   @unique
+  phone     String?
+  role      String   @default("PASSENGER") // design enum UserRole: PASSENGER | ADMIN
+
+  bookings Booking[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Flight {
+  id             String   @id @default(uuid())
+  flightNumber   String
+  airline        String
+  origin         String
+  destination    String
+  departureAt    DateTime
+  arrivalAt      DateTime
+  price          Float // design: Decimal(10,2) on PostgreSQL
+  currency       String
+  totalSeats     Int
+  availableSeats Int
+  status         String   @default("SCHEDULED") // design enum FlightStatus
+
+  bookings Booking[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([origin, destination, departureAt])
+}
+
+model Booking {
+  id          String   @id @default(uuid())
+  reference   String   @unique // SKY-XXXXXX
+  userId      String
+  flightId    String
+  seats       Int
+  totalAmount Float // design: Decimal(10,2) on PostgreSQL
+  currency    String
+  status      String   @default("PENDING") // design enum BookingStatus: PENDING | CONFIRMED | CANCELLED
+
+  user     User      @relation(fields: [userId], references: [id])
+  flight   Flight    @relation(fields: [flightId], references: [id])
+  payments Payment[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+  @@index([flightId])
+}
+
+// Modelled for later (README Phase 5) — NOT built in the MVP.
+model Payment {
+  id                String   @id @default(uuid())
+  bookingId         String
+  amount            Float // design: Decimal(10,2) on PostgreSQL
+  currency          String
+  status            String   @default("PENDING") // design enum PaymentStatus: PENDING | PAID | FAILED | REFUNDED
+  provider          String?
+  providerReference String?
+
+  booking Booking @relation(fields: [bookingId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([bookingId])
+}
