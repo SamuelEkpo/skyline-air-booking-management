@@ -25,6 +25,10 @@ model User {
   lastName  String
   email     String   @unique
   phone     String?
+  // Phase 3: bcrypt password hash for registered accounts. Null for
+  // guest/passenger records created implicitly by the booking flow —
+  // such a record can later be "claimed" by registering with its email.
+  passwordHash String?
   role      String   @default("PASSENGER") // design enum UserRole: PASSENGER | ADMIN
 
   bookings Booking[]
@@ -63,7 +67,11 @@ model Booking {
   seats       Int
   totalAmount Float // design: Decimal(10,2) on PostgreSQL
   currency    String
-  status      String   @default("PENDING") // design enum BookingStatus: PENDING | CONFIRMED | CANCELLED
+  status      String   @default("PENDING") // design enum BookingStatus: PENDING | CONFIRMED | CANCELLED | CHECKED_IN
+  // Phase 3: online check-in. Seat label (e.g. "14A") assigned at check-in,
+  // unique per flight among checked-in bookings; cleared on cancellation.
+  seat        String?
+  checkedInAt DateTime?
 
   user     User      @relation(fields: [userId], references: [id])
   flight   Flight    @relation(fields: [flightId], references: [id])

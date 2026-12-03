@@ -2,6 +2,15 @@ import express, { Request, Response } from "express";
 import cors from "cors";
 import { prisma } from "./prisma";
 import { generateBookingReference } from "./utils/reference";
+import {
+  hashPassword,
+  verifyPassword,
+  issueToken,
+  userJson,
+  optionalAuth,
+  requireAuth,
+  requireAdmin,
+} from "./auth";
 
 export const app = express();
 app.use(cors());
@@ -13,6 +22,28 @@ function error(res: Response, status: number, code: string, message: string) {
 
 function money(n: number): string {
   return n.toFixed(2);
+}
+
+// The schema has no aircraft column in this build, so the aircraft type is
+// derived deterministically from the route (mirrors the seed's per-leg
+// assignments): long-haul widebodies, A321neo on the Accra regional route,
+// E195-E2 on thinner domestic routes, 737s on the trunk.
+const LONG_HAUL = new Set(["LHR", "DXB", "JFK", "ATL", "JNB"]);
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function aircraftFor(f: any): string {
+  const { origin, destination, flightNumber } = f;
+  if (LONG_HAUL.has(origin) || LONG_HAUL.has(destination)) {
+    const n = parseInt(String(flightNumber).replace(/\D/g, ""), 10) || 0;
+    return n % 4 < 2 ? "Airbus A330-300" : "Boeing 787-9";
+  }
+  if (origin === "ACC" || destination === "ACC") return "Airbus A321neo";
+  if (origin === "KAN" || destination === "KAN") {
+    return origin === "ABV" || destination === "ABV" ? "Embraer E195-E2" : "Boeing 737-700";
+  }
+  if (origin === "PHC" || destination === "PHC" || origin === "ENU" || destination === "ENU") {
+    return "Embraer E195-E2";
+  }
+  return "Boeing 737-800";
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -28,32 +59,154 @@ function flightJson(f: any) {
     durationMinutes: Math.round((f.arrivalAt.getTime() - f.departureAt.getTime()) / 60000),
     price: money(f.price),
     currency: f.currency,
+    aircraft: aircraftFor(f),
     totalSeats: f.totalSeats,
     availableSeats: f.availableSeats,
     status: f.status,
   };
 }
 
+// Deterministic departure gate derived from the flight number, so the
+// boarding pass is stable for a flight without a gate-management system.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function gateFor(f: any): string {
+  const n = parseInt(String(f.flightNumber).replace(/\D/g, ""), 10) || 0;
+  return `${"ABCD"[n % 4]}${(n % 12) + 1}`;
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function bookingJson(b: any) {
+  const payment = b.payments?.[0] ?? null;
   return {
     reference: b.reference,
     status: b.status,
     seats: b.seats,
     totalAmount: money(b.totalAmount),
     currency: b.currency,
+    // Phase 3 check-in state (null until the booking is checked in).
+    checkIn: b.checkedInAt
+      ? {
+          seat: b.seat,
+          gate: gateFor(b.flight),
+          checkedInAt: b.checkedInAt.toISOString(),
+          boardingAt: new Date(b.flight.departureAt.getTime() - 40 * 60000).toISOString(),
+        }
+      : null,
     passenger: {
       firstName: b.user.firstName,
       lastName: b.user.lastName,
       email: b.user.email,
     },
     flight: flightJson(b.flight),
+    // Payment is a STUB in this build (docs/mvp-scope.md): a record is
+    // created so the flow and dashboard can show its status, but no real
+    // payment provider is integrated and no money is ever collected.
+    payment: payment
+      ? {
+          status: payment.status,
+          provider: payment.provider,
+          amount: money(payment.amount),
+          currency: payment.currency,
+          collected: false,
+        }
+      : null,
     createdAt: b.createdAt.toISOString(),
   };
 }
 
+const bookingInclude = {
+  user: true,
+  flight: true,
+  payments: { orderBy: { createdAt: "desc" as const }, take: 1 },
+};
+
 app.get("/health", (_req: Request, res: Response) => {
   res.json({ status: "ok", service: "skyline-air-backend" });
+});
+
+// Airport directory for the network Skyline Air serves in this build.
+// Codes match the seeded flight data; the frontend uses this to label
+// search fields and results (and falls back to its own copy offline).
+export const AIRPORTS = [
+  { code: "LOS", city: "Lagos", name: "Murtala Muhammed Intl", country: "Nigeria" },
+  { code: "ABV", city: "Abuja", name: "Nnamdi Azikiwe Intl", country: "Nigeria" },
+  { code: "PHC", city: "Port Harcourt", name: "Port Harcourt Intl", country: "Nigeria" },
+  { code: "KAN", city: "Kano", name: "Mallam Aminu Kano Intl", country: "Nigeria" },
+  { code: "ENU", city: "Enugu", name: "Akanu Ibiam Intl", country: "Nigeria" },
+  { code: "ACC", city: "Accra", name: "Kotoka Intl", country: "Ghana" },
+  { code: "LHR", city: "London", name: "Heathrow", country: "United Kingdom" },
+  { code: "DXB", city: "Dubai", name: "Dubai Intl", country: "UAE" },
+  { code: "JFK", city: "New York", name: "John F. Kennedy Intl", country: "United States" },
+  { code: "ATL", city: "Atlanta", name: "Hartsfield–Jackson Intl", country: "United States" },
+  { code: "JNB", city: "Johannesburg", name: "O.R. Tambo Intl", country: "South Africa" },
+];
+
+app.get("/api/airports", (_req: Request, res: Response) => {
+  res.json({ airports: AIRPORTS });
+});
+
+// ---------------------------------------------------------------------------
+// Passenger accounts (Phase 3). Register/login issue a JWT; bookings made
+// while signed in are linked to the account and listed by /api/auth/bookings.
+// Guest booking (no token) is unchanged.
+// ---------------------------------------------------------------------------
+
+const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+
+app.post("/api/auth/register", async (req: Request, res: Response) => {
+  const { firstName, lastName, email, password, phone } = req.body ?? {};
+  if (
+    !firstName || !lastName ||
+    typeof email !== "string" || !EMAIL_RE.test(email) ||
+    typeof password !== "string" || password.length < 8
+  ) {
+    return error(res, 400, "VALIDATION_ERROR", "firstName, lastName, a valid email and a password of at least 8 characters are required.");
+  }
+  const existing = await prisma.user.findUnique({ where: { email } });
+  if (existing?.passwordHash) {
+    return error(res, 409, "EMAIL_TAKEN", "An account with this email already exists. Please sign in instead.");
+  }
+  const passwordHash = await hashPassword(password);
+  // A guest passenger record with this email (created by an earlier guest
+  // booking) is claimed: same record, now with credentials — its bookings
+  // stay attached.
+  const user = existing
+    ? await prisma.user.update({
+        where: { id: existing.id },
+        data: { firstName, lastName, phone: phone ?? existing.phone, passwordHash },
+      })
+    : await prisma.user.create({
+        data: { firstName, lastName, email, phone: phone ?? null, passwordHash },
+      });
+  const u = userJson(user);
+  return res.status(201).json({ token: issueToken(u), user: u });
+});
+
+app.post("/api/auth/login", async (req: Request, res: Response) => {
+  const { email, password } = req.body ?? {};
+  if (typeof email !== "string" || typeof password !== "string") {
+    return error(res, 400, "VALIDATION_ERROR", "email and password are required.");
+  }
+  const user = await prisma.user.findUnique({ where: { email } });
+  // One generic message: never reveal whether the email or password failed.
+  if (!user?.passwordHash || !(await verifyPassword(password, user.passwordHash))) {
+    return error(res, 401, "INVALID_CREDENTIALS", "Email or password is incorrect.");
+  }
+  const u = userJson(user);
+  return res.json({ token: issueToken(u), user: u });
+});
+
+app.get("/api/auth/me", requireAuth, (req: Request, res: Response) => {
+  return res.json({ user: req.authUser });
+});
+
+app.get("/api/auth/bookings", requireAuth, async (req: Request, res: Response) => {
+  const bookings = await prisma.booking.findMany({
+    where: { userId: req.authUser!.id },
+    orderBy: { createdAt: "desc" },
+    include: bookingInclude,
+  });
+  return res.json({ bookings: bookings.map(bookingJson) });
 });
 
 function dayRange(dateStr: string): { start: Date; end: Date } | null {
@@ -128,17 +281,22 @@ app.get("/api/flights/:id", async (req: Request, res: Response) => {
   return res.json(flightJson(flight));
 });
 
-app.post("/api/bookings", async (req: Request, res: Response) => {
+app.post("/api/bookings", optionalAuth, async (req: Request, res: Response) => {
   const { flightId, seats, passenger } = req.body ?? {};
+  // Signed-in passengers book under their account (passenger block may be
+  // omitted — the account supplies name/email). Guests must supply it, as
+  // before Phase 3.
+  const account = req.authUser;
   if (
     !flightId ||
     !Number.isInteger(seats) ||
     seats < 1 ||
-    !passenger?.firstName ||
-    !passenger?.lastName ||
-    !passenger?.email ||
-    typeof passenger.email !== "string" ||
-    !passenger.email.includes("@")
+    (!account &&
+      (!passenger?.firstName ||
+        !passenger?.lastName ||
+        !passenger?.email ||
+        typeof passenger.email !== "string" ||
+        !passenger.email.includes("@")))
   ) {
     return error(res, 400, "VALIDATION_ERROR", "flightId, a positive integer seats, and passenger firstName, lastName and a valid email are required.");
   }
@@ -148,16 +306,19 @@ app.post("/api/bookings", async (req: Request, res: Response) => {
   if (flight.status === "CANCELLED") return error(res, 409, "FLIGHT_NOT_BOOKABLE", "This flight is cancelled and cannot be booked.");
   if (flight.availableSeats < seats) return error(res, 409, "INSUFFICIENT_SEATS", "This flight does not have enough available seats.");
 
-  const user = await prisma.user.upsert({
-    where: { email: passenger.email },
-    update: { firstName: passenger.firstName, lastName: passenger.lastName, phone: passenger.phone ?? undefined },
-    create: {
-      firstName: passenger.firstName,
-      lastName: passenger.lastName,
-      email: passenger.email,
-      phone: passenger.phone ?? null,
-    },
-  });
+  const user = account
+    ? await prisma.user.findUnique({ where: { id: account.id } })
+    : await prisma.user.upsert({
+        where: { email: passenger.email },
+        update: { firstName: passenger.firstName, lastName: passenger.lastName, phone: passenger.phone ?? undefined },
+        create: {
+          firstName: passenger.firstName,
+          lastName: passenger.lastName,
+          email: passenger.email,
+          phone: passenger.phone ?? null,
+        },
+      });
+  if (!user) return error(res, 401, "INVALID_TOKEN", "Your session has expired or is invalid. Please sign in again.");
 
   // Generate a unique booking reference (retry on the rare collision).
   let reference = generateBookingReference();
@@ -176,7 +337,7 @@ app.post("/api/bookings", async (req: Request, res: Response) => {
       where: { id: flightId },
       data: { availableSeats: { decrement: seats } },
     });
-    return tx.booking.create({
+    const created = await tx.booking.create({
       data: {
         reference,
         userId: user.id,
@@ -186,7 +347,21 @@ app.post("/api/bookings", async (req: Request, res: Response) => {
         currency: fresh.currency,
         status: "CONFIRMED",
       },
-      include: { user: true, flight: true },
+    });
+    // Payment STUB: record the intent only. No provider is integrated and
+    // no money is collected in this build (docs/mvp-scope.md).
+    await tx.payment.create({
+      data: {
+        bookingId: created.id,
+        amount: fresh.price * seats,
+        currency: fresh.currency,
+        status: "PENDING",
+        provider: "STUB",
+      },
+    });
+    return tx.booking.findUnique({
+      where: { id: created.id },
+      include: bookingInclude,
     });
   }).catch((e: Error) => {
     if (e.message === "INSUFFICIENT_SEATS") return null;
@@ -200,7 +375,7 @@ app.post("/api/bookings", async (req: Request, res: Response) => {
 app.get("/api/bookings/:reference", async (req: Request, res: Response) => {
   const booking = await prisma.booking.findUnique({
     where: { reference: req.params.reference },
-    include: { user: true, flight: true },
+    include: bookingInclude,
   });
   if (!booking) return error(res, 404, "BOOKING_NOT_FOUND", "No booking exists with that reference.");
   return res.json(bookingJson(booking));
@@ -209,7 +384,7 @@ app.get("/api/bookings/:reference", async (req: Request, res: Response) => {
 app.post("/api/bookings/:reference/cancel", async (req: Request, res: Response) => {
   const booking = await prisma.booking.findUnique({
     where: { reference: req.params.reference },
-    include: { user: true, flight: true },
+    include: bookingInclude,
   });
   if (!booking) return error(res, 404, "BOOKING_NOT_FOUND", "No booking exists with that reference.");
 
@@ -222,12 +397,193 @@ app.post("/api/bookings/:reference/cancel", async (req: Request, res: Response) 
       where: { id: booking.flightId },
       data: { availableSeats: { increment: booking.seats } },
     });
+    // Void the payment stub alongside the booking (nothing was collected,
+    // so this is a status change only — never a refund).
+    await tx.payment.updateMany({
+      where: { bookingId: booking.id, status: "PENDING" },
+      data: { status: "CANCELLED" },
+    });
+    // Cancel rule (Phase 3): cancelling a CHECKED_IN booking cancels its
+    // check-in in the same action — the assigned seat is released and the
+    // check-in timestamp cleared, so no separate "undo check-in" step is
+    // needed before cancelling.
     return tx.booking.update({
       where: { id: booking.id },
-      data: { status: "CANCELLED" },
-      include: { user: true, flight: true },
+      data: { status: "CANCELLED", seat: null, checkedInAt: null },
+      include: bookingInclude,
     });
   });
 
   return res.json(bookingJson(updated));
+});
+
+// ---------------------------------------------------------------------------
+// Online check-in (Phase 3). Window: for this demo build, check-in is open
+// from booking until departure (stated in the UI) — a production build
+// would open 24–48h before departure. One seat is assigned per booking
+// (the booking's named passenger), deterministically and unique per flight
+// among checked-in bookings.
+// ---------------------------------------------------------------------------
+
+function seatLabel(index: number): string {
+  const row = Math.floor(index / 6) + 1;
+  return `${row}${"ABCDEF"[index % 6]}`;
+}
+
+function hashCode(s: string): number {
+  let h = 0;
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return h;
+}
+
+app.post("/api/bookings/:reference/check-in", async (req: Request, res: Response) => {
+  const booking = await prisma.booking.findUnique({
+    where: { reference: req.params.reference },
+    include: bookingInclude,
+  });
+  if (!booking) return error(res, 404, "BOOKING_NOT_FOUND", "No booking exists with that reference.");
+  if (booking.status === "CHECKED_IN") {
+    return error(res, 409, "ALREADY_CHECKED_IN", "This booking is already checked in.");
+  }
+  if (booking.status !== "CONFIRMED") {
+    return error(res, 409, "NOT_CHECKABLE", `A ${booking.status.toLowerCase()} booking cannot be checked in.`);
+  }
+  if (booking.flight.departureAt.getTime() <= Date.now()) {
+    return error(res, 409, "FLIGHT_DEPARTED", "This flight has already departed; check-in is closed.");
+  }
+
+  // Pick a seat: start from a reference-derived offset in the cabin and
+  // walk forward until a seat not held by another checked-in booking on
+  // this flight is found.
+  const taken = new Set(
+    (
+      await prisma.booking.findMany({
+        where: { flightId: booking.flightId, status: "CHECKED_IN", seat: { not: null } },
+        select: { seat: true },
+      })
+    ).map((b) => b.seat as string),
+  );
+  const capacity = booking.flight.totalSeats;
+  const start = hashCode(booking.reference) % capacity;
+  let seat: string | null = null;
+  for (let i = 0; i < capacity; i++) {
+    const candidate = seatLabel((start + i) % capacity);
+    if (!taken.has(candidate)) {
+      seat = candidate;
+      break;
+    }
+  }
+  if (!seat) return error(res, 409, "NO_SEATS_AVAILABLE", "No seats remain for check-in on this flight.");
+
+  const updated = await prisma.booking.update({
+    where: { id: booking.id },
+    data: { status: "CHECKED_IN", seat, checkedInAt: new Date() },
+    include: bookingInclude,
+  });
+  return res.json(bookingJson(updated));
+});
+
+// ---------------------------------------------------------------------------
+// Admin read endpoints (pro-polish pass). Read-only views over the same data
+// the booking flow writes, for the operations dashboard. Phase 3: every
+// /api/admin/* route requires the admin API key (x-admin-key header,
+// ADMIN_API_KEY env — see src/auth.ts). This is a shared operations key,
+// not per-admin accounts; it keeps the dashboard out of public reach but
+// should be replaced by real admin accounts before production exposure.
+// ---------------------------------------------------------------------------
+
+app.use("/api/admin", requireAdmin);
+
+app.get("/api/admin/stats", async (_req: Request, res: Response) => {
+  const now = new Date();
+  const [flights, bookings, passengers, revenueAgg, seatsAgg, byStatus, routeGroups] =
+    await Promise.all([
+      prisma.flight.findMany(),
+      prisma.booking.count(),
+      prisma.user.count({ where: { role: "PASSENGER" } }),
+      prisma.booking.aggregate({
+        _sum: { totalAmount: true },
+        // Checked-in bookings were confirmed first — still booked value.
+        where: { status: { in: ["CONFIRMED", "CHECKED_IN"] } },
+      }),
+      prisma.booking.aggregate({
+        _sum: { seats: true },
+        where: { status: { not: "CANCELLED" } },
+      }),
+      prisma.booking.groupBy({ by: ["status"], _count: { _all: true } }),
+      prisma.booking.groupBy({
+        by: ["flightId"],
+        _count: { _all: true },
+        _sum: { seats: true },
+        where: { status: { not: "CANCELLED" } },
+        orderBy: { _count: { flightId: "desc" } },
+        take: 5,
+      }),
+    ]);
+
+  const totalCapacity = flights.reduce((s, f) => s + f.totalSeats, 0);
+  const totalAvailable = flights.reduce((s, f) => s + f.availableSeats, 0);
+  const seatsSold = seatsAgg._sum.seats ?? 0;
+
+  const topFlights = await prisma.flight.findMany({
+    where: { id: { in: routeGroups.map((g) => g.flightId) } },
+  });
+  const topRoutes = routeGroups.map((g) => {
+    const f = topFlights.find((x) => x.id === g.flightId);
+    return {
+      route: f ? `${f.origin} → ${f.destination}` : g.flightId,
+      bookings: g._count._all,
+      seats: g._sum.seats ?? 0,
+    };
+  });
+
+  return res.json({
+    totals: {
+      flights: flights.length,
+      upcomingFlights: flights.filter((f) => f.departureAt >= now && f.status !== "CANCELLED").length,
+      bookings,
+      passengers,
+      seatsSold,
+      // Booked value of CONFIRMED bookings. Payments are a stub in this
+      // build — this is booking value, not collected revenue.
+      bookedRevenue: money(revenueAgg._sum.totalAmount ?? 0),
+      currency: flights[0]?.currency ?? "NGN",
+    },
+    occupancy: {
+      capacity: totalCapacity,
+      available: totalAvailable,
+      soldPercent:
+        totalCapacity > 0 ? Math.round(((totalCapacity - totalAvailable) / totalCapacity) * 10000) / 100 : 0,
+    },
+    bookingsByStatus: Object.fromEntries(byStatus.map((s) => [s.status, s._count._all])),
+    topRoutes,
+  });
+});
+
+app.get("/api/admin/flights", async (_req: Request, res: Response) => {
+  const flights = await prisma.flight.findMany({
+    orderBy: { departureAt: "asc" },
+    include: { _count: { select: { bookings: true } } },
+  });
+  return res.json({
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    flights: flights.map((f: any) => ({
+      ...flightJson(f),
+      bookingsCount: f._count.bookings,
+      seatsSold: f.totalSeats - f.availableSeats,
+      occupancyPercent:
+        f.totalSeats > 0 ? Math.round(((f.totalSeats - f.availableSeats) / f.totalSeats) * 1000) / 10 : 0,
+    })),
+  });
+});
+
+app.get("/api/admin/bookings", async (req: Request, res: Response) => {
+  const raw = Number(req.query.limit ?? 50);
+  const limit = Number.isInteger(raw) && raw > 0 ? Math.min(raw, 200) : 50;
+  const bookings = await prisma.booking.findMany({
+    orderBy: { createdAt: "desc" },
+    take: limit,
+    include: bookingInclude,
+  });
+  return res.json({ bookings: bookings.map(bookingJson) });
 });

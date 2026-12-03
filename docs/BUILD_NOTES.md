@@ -147,3 +147,165 @@ step), no admin dashboard, no flight-management UI/API, no notifications.
   KAN) as sample data only.
 - The frontend has no booking lookup/cancel page yet; view/cancel is
   available via the API (docs/api-spec.md).
+
+---
+
+## Pro-polish pass (2026-12-03, branch `pro-polish` — not pushed/deployed)
+
+Frontend + backend taken from the MVP slice to a professional,
+airline-grade product surface:
+
+- **Frontend redesign** (`frontend/src/`): new design system in
+  `globals.css` (navy/sky/gold palette, CSS-only animations — hero
+  gradient + flying plane, entrance fades, hover lifts, shimmer
+  skeletons, animated confirmation), shared `lib/api.ts`, sticky header
+  with nav and footer. Home page: hero + trip-type/passenger search with
+  airport dropdowns and swap, flight cards with route timeline, price and
+  seat badges, round-trip booking (two bookings), passenger details with
+  price summary and an explicit demo-payment notice, animated
+  confirmation with booking reference(s). New `/manage` page (retrieve +
+  cancel with confirm step) and `/admin` operations dashboard (stat
+  cards, network occupancy bar, bookings-by-status, busiest flights,
+  flights table with per-flight occupancy, latest bookings table).
+- **Backend additions** (`backend/src/app.ts`): `GET /api/airports`
+  (served-airport directory), `GET /api/admin/stats`,
+  `GET /api/admin/flights`, `GET /api/admin/bookings`. Bookings now create
+  a **payment stub** record (`provider: "STUB"`, `status: PENDING`,
+  `collected: false` in the API response) which is set to `CANCELLED`
+  when the booking is cancelled — no payment provider is integrated and
+  no money is collected. Flight responses include a derived `aircraft`
+  type (route-based; the schema has no aircraft column in this build).
+  Admin endpoints are read-only and unauthenticated, as before — they
+  must sit behind real admin auth before public production exposure
+  (docs/api-spec.md).
+- **Seed** (`backend/prisma/seed.ts`): 304 sample flights over 14 days —
+  Nigerian domestic network (LOS/ABV/PHC/KAN/ENU), Accra regional, and
+  London/Dubai/New York/Atlanta/Johannesburg long-haul, with varied
+  aircraft, seat counts and fares — plus 8 sample passengers, an ops
+  admin user and 10 sample bookings (CONFIRMED/PENDING/CANCELLED) so the
+  dashboard shows a living system.
+- **Tests**: 15 passing (9 original + 6 new in `tests/admin.test.ts`).
+  A `backend/vitest.config.ts` now pins tests to the prepared `test.db`
+  and runs test files sequentially — the two test files share one SQLite
+  database and each file's `beforeEach` resets bookings/users, so
+  parallel files corrupted each other's data (and, before this, the app
+  under test silently fell back to the `.env` dev database).
+- Verified locally end-to-end with curl: search → book (SKY- ref,
+  payment stub PENDING) → retrieve → cancel (seats restored, stub
+  CANCELLED), plus all admin endpoints; production frontend build passes
+  and all three routes serve 200.
+
+---
+
+## Phase 3 (2026-12-03, branch `phase3-auth-checkin` — not pushed/deployed)
+
+Accounts, admin security, and online check-in, following the Phase 2
+patterns (single-file `src/app.ts` API + new `src/auth.ts`, shared
+`frontend/src/lib/api.ts` client).
+
+### What was added
+
+- **Passenger accounts** (`backend/src/auth.ts`, routes in `app.ts`):
+  `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me`,
+  `GET /api/auth/bookings` ("My bookings"). Passwords are bcrypt-hashed
+  (`bcryptjs`, cost 10) — only the hash is stored, in the new
+  `User.passwordHash` column (nullable: guest passenger records have
+  none). Sessions are JWTs (HS256, `jsonwebtoken`, 7-day expiry) sent as
+  `Authorization: Bearer <token>`. Registering with the email of an
+  existing guest passenger record **claims** it — the account inherits
+  that record's earlier guest bookings. Booking creation accepts an
+  optional bearer token: signed-in bookings link to the account (the
+  passenger block may be omitted); guest booking by reference works
+  exactly as before. Frontend: new `/account` page (register/sign-in,
+  My bookings list with per-booking manage/check-in links), nav gains
+  "My trips", and the shared API client attaches the stored token
+  (localStorage) automatically.
+- **Admin protection**: every `/api/admin/*` route now requires the
+  admin API key in the `x-admin-key` header (`requireAdmin`, constant-time
+  comparison) — 401 `ADMIN_KEY_REQUIRED` without/with a wrong key. The
+  frontend `/admin` page is gated: no key → locked panel asking for the
+  key; the key is kept in **sessionStorage only** and sent as the header;
+  a rejected key clears it and returns to the locked state; a Lock button
+  forgets it. This is a shared operations key, not per-admin accounts.
+- **Online check-in + boarding pass**: `POST /api/bookings/:reference/check-in`
+  for CONFIRMED bookings. Demo window: **check-in is open any time from
+  booking until departure** (stated in the UI; production would open
+  24–48h before). Assigns one seat per booking (the named passenger),
+  deterministic and unique per flight among checked-in bookings
+  (reference-derived starting point in the cabin, walking forward past
+  taken seats; format `14A` from the flight's seat capacity), sets status
+  `CHECKED_IN` + `checkedInAt`, and derives a stable gate from the flight
+  number. Duplicate check-in → 409 `ALREADY_CHECKED_IN`; cancelled/other
+  statuses → 409 `NOT_CHECKABLE`; departed flight → 409 `FLIGHT_DEPARTED`.
+  New `Booking.seat` / `Booking.checkedInAt` columns. The response (and
+  GET booking) carries `checkIn: { seat, gate, checkedInAt, boardingAt }`
+  (boarding = departure − 40 min). Frontend `/manage` gains a check-in
+  button, and renders a boarding-pass card (passenger, flight, route,
+  date, boarding/departure times, seat, gate, reference) with a QR-style
+  visual generated locally as inline SVG from the reference+seat — it is
+  decorative, **not a scannable IATA barcode**, and is labelled as
+  generated locally in code comments.
+  **Cancel rule (chosen, applied consistently):** cancelling a checked-in
+  booking cancels the check-in in the same action — seat released,
+  `seat`/`checkedInAt` cleared, seats returned, payment stub voided as
+  before. There is no separate "undo check-in" step. The manage page
+  says so in its cancel confirmation.
+- **Schema changes**: `User.passwordHash String?`,
+  `Booking.seat String?`, `Booking.checkedInAt DateTime?`, and
+  `CHECKED_IN` as a new `Booking.status` string value (no enum migration
+  needed on SQLite). In this sandbox `prisma generate` only succeeds
+  with the local-engine env vars from the Phase 2 notes
+  (`PRISMA_QUERY_ENGINE_LIBRARY` / `PRISMA_SCHEMA_ENGINE_BINARY` +
+  `CHECKPOINT_DISABLE=1`); with those set it generates normally, and
+  `prisma db push` works as before. On a normal machine/CI none of this
+  is needed.
+- **Admin stats fix**: booked value now counts CONFIRMED **and**
+  CHECKED_IN bookings (check-in no longer makes booked value drop).
+
+### Environment variables (new)
+
+| Variable | Purpose | Development default (fallback when unset) |
+|---|---|---|
+| `JWT_SECRET` | Signs passenger session JWTs | `skyline-dev-jwt-secret-change-me` |
+| `ADMIN_API_KEY` | Key required in `x-admin-key` for `/api/admin/*`; also what staff type into the `/admin` gate | `skyline-admin-dev-key` |
+
+Both defaults are documented here and in `backend/.env.example` and are
+**for local development only** — set real random values in any deployed
+environment. On Render, set both on the backend service before deploying
+this branch, or the public dev defaults would protect production.
+
+### Tests & verification (this VM, 2026-12-03)
+
+- Backend: **29 passed, 0 failed** — the 15 pre-existing tests (admin
+  behaviour tests now send the admin key header) + 14 new in
+  `tests/phase3.test.ts`: register/token/me, hash-only storage, duplicate
+  email 409, login + wrong-password 401, `/me` without token 401,
+  signed-in booking appears in My bookings (and not in another
+  account's), guest-email claim, admin 401 without/wrong key and 200
+  with key on all three endpoints, check-in success with seat+gate,
+  duplicate check-in 409, distinct seats per flight, check-in rejected
+  for cancelled/unknown bookings, cancel-after-check-in releasing the
+  seat. Backend typecheck + `tsc` build clean.
+- Frontend: typecheck clean; production build passes with routes
+  `/`, `/manage`, `/account`, `/admin` — all four serve 200 from
+  `next start`.
+- Curl-verified against a freshly seeded throwaway database: register →
+  login (wrong password 401) → `/api/auth/me` → book while signed in
+  (`SKY-JN2YAV`) → appears in `/api/auth/bookings` → check-in
+  (CHECKED_IN, seat 3A, gate A5) → duplicate check-in 409 → admin stats
+  401 without key, 401 with wrong key, 200 with the dev key → a seeded
+  guest booking (`SKY-DEMO01`) checked in by reference alone (seat 14C).
+
+### Remaining limitations (Phase 3)
+
+- No password reset / email verification; no per-admin accounts or
+  roles (single shared admin key); JWTs are not revocable server-side.
+- One seat is assigned per booking (the named passenger) even for
+  multi-seat bookings — per-passenger seat selection is future work,
+  as is a real seat map.
+- Check-in window is demo-wide (booking → departure); a production
+  window (e.g. opens 24h before) is a small change in the check-in route.
+- The boarding-pass code visual is decorative, not a scannable barcode.
+- Payments remain the Phase 2 stub; nothing about money changed.
+- Before this branch is deployed: set real `JWT_SECRET` and
+  `ADMIN_API_KEY` on the Render backend service.
