@@ -5,11 +5,16 @@ import Link from "next/link";
 import {
   AuthUser,
   Booking,
+  NotificationRecord,
+  SUPPORT_TICKET_TYPES,
+  SupportTicket,
   api,
   formatDate,
   formatMoney,
+  formatTime,
   getToken,
   setToken,
+  ticketPdfUrl,
 } from "../../lib/api";
 
 // Phase 3 — passenger accounts: register / sign in, and "My bookings".
@@ -23,6 +28,18 @@ export default function AccountPage() {
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // Phase 5 — profile self-update (PATCH /api/auth/me).
+  const [profile, setProfile] = useState({ firstName: "", lastName: "", phone: "" });
+  const [profileNotice, setProfileNotice] = useState<string | null>(null);
+  // Phase 7 — notification inbox (Module L) and support tickets (Module K).
+  const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [supportTickets, setSupportTickets] = useState<SupportTicket[]>([]);
+  const [staffQueue, setStaffQueue] = useState<SupportTicket[]>([]);
+  const [openTicket, setOpenTicket] = useState<SupportTicket | null>(null);
+  const [ticketForm, setTicketForm] = useState({ type: "ENQUIRY", subject: "", message: "", bookingReference: "" });
+  const [replyDraft, setReplyDraft] = useState("");
+  const [supportNotice, setSupportNotice] = useState<string | null>(null);
 
   const loadBookings = useCallback(async () => {
     try {
@@ -30,6 +47,40 @@ export default function AccountPage() {
       setBookings(data.bookings);
     } catch {
       setBookings([]);
+    }
+  }, []);
+
+  const loadInbox = useCallback(async () => {
+    try {
+      const data = await api<{ notifications: NotificationRecord[]; unreadCount: number }>("/api/auth/notifications");
+      setNotifications(data.notifications);
+      setUnreadCount(data.unreadCount);
+    } catch {
+      setNotifications([]);
+      setUnreadCount(0);
+    }
+  }, []);
+
+  const loadSupport = useCallback(async () => {
+    try {
+      const data = await api<{ tickets: SupportTicket[] }>("/api/support/tickets");
+      setSupportTickets(data.tickets);
+    } catch {
+      setSupportTickets([]);
+    }
+  }, []);
+
+  // Phase 7 — staff queue: accounts whose role holds support:manage
+  // (e.g. customer service representatives) also work the shared
+  // queue from here, because conversation replies are account-based.
+  // For ordinary passengers the gated call simply fails and the
+  // section stays hidden.
+  const loadStaffQueue = useCallback(async () => {
+    try {
+      const data = await api<{ tickets: SupportTicket[] }>("/api/admin/support/tickets?limit=50");
+      setStaffQueue(data.tickets);
+    } catch {
+      setStaffQueue([]);
     }
   }, []);
 
@@ -42,14 +93,22 @@ export default function AccountPage() {
       try {
         const data = await api<{ user: AuthUser }>("/api/auth/me");
         setUser(data.user);
+        setProfile({
+          firstName: data.user.firstName,
+          lastName: data.user.lastName,
+          phone: data.user.phone ?? "",
+        });
         await loadBookings();
+        await loadInbox();
+        await loadSupport();
+        await loadStaffQueue();
       } catch {
         setToken(null);
       } finally {
         setLoading(false);
       }
     })();
-  }, [loadBookings]);
+  }, [loadBookings, loadInbox, loadSupport, loadStaffQueue]);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -68,6 +127,9 @@ export default function AccountPage() {
       setToken(data.token);
       setUser(data.user);
       await loadBookings();
+      await loadInbox();
+      await loadSupport();
+      await loadStaffQueue();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Something went wrong. Please try again.");
     } finally {
@@ -79,6 +141,98 @@ export default function AccountPage() {
     setToken(null);
     setUser(null);
     setBookings([]);
+    setNotifications([]);
+    setUnreadCount(0);
+    setSupportTickets([]);
+    setStaffQueue([]);
+    setOpenTicket(null);
+  }
+
+  // Phase 7 — inbox + support actions.
+  async function markRead(id: string) {
+    try {
+      const data = await api<{ notification: NotificationRecord }>(`/api/auth/notifications/${id}/read`, {
+        method: "PATCH",
+        body: JSON.stringify({}),
+      });
+      setNotifications((prev) => prev.map((n) => (n.id === id ? data.notification : n)));
+      setUnreadCount((c) => Math.max(0, c - 1));
+    } catch {
+      // Leave the row unread; the next load reconciles.
+    }
+  }
+
+  async function viewTicket(id: string) {
+    try {
+      const data = await api<{ ticket: SupportTicket }>(`/api/support/tickets/${id}`);
+      setOpenTicket(data.ticket);
+      setReplyDraft("");
+    } catch (err) {
+      setSupportNotice(err instanceof Error ? err.message : "Could not open that ticket.");
+    }
+  }
+
+  async function createTicket(e: React.FormEvent) {
+    e.preventDefault();
+    setSupportNotice(null);
+    try {
+      const data = await api<{ ticket: SupportTicket }>("/api/support/tickets", {
+        method: "POST",
+        body: JSON.stringify({
+          type: ticketForm.type,
+          subject: ticketForm.subject,
+          message: ticketForm.message,
+          bookingReference: ticketForm.bookingReference.trim() || undefined,
+        }),
+      });
+      setTicketForm({ type: "ENQUIRY", subject: "", message: "", bookingReference: "" });
+      setSupportNotice(`Ticket ${data.ticket.reference} opened — our team will reply here.`);
+      await loadSupport();
+      await loadInbox();
+      setOpenTicket(data.ticket);
+    } catch (err) {
+      setSupportNotice(err instanceof Error ? err.message : "Could not open the ticket.");
+    }
+  }
+
+  async function sendReply(e: React.FormEvent) {
+    e.preventDefault();
+    if (!openTicket || !replyDraft.trim()) return;
+    try {
+      const data = await api<{ ticket: SupportTicket }>(`/api/support/tickets/${openTicket.id}/messages`, {
+        method: "POST",
+        body: JSON.stringify({ body: replyDraft }),
+      });
+      setOpenTicket(data.ticket);
+      setReplyDraft("");
+      await loadSupport();
+      await loadStaffQueue();
+    } catch (err) {
+      setSupportNotice(err instanceof Error ? err.message : "Could not send your reply.");
+    }
+  }
+
+  async function saveProfile(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    setProfileNotice(null);
+    try {
+      const data = await api<{ user: AuthUser }>("/api/auth/me", {
+        method: "PATCH",
+        body: JSON.stringify({
+          firstName: profile.firstName,
+          lastName: profile.lastName,
+          phone: profile.phone || null,
+        }),
+      });
+      setUser(data.user);
+      setProfileNotice("Profile saved.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not save your profile.");
+    } finally {
+      setBusy(false);
+    }
   }
 
   if (loading) {
@@ -192,6 +346,51 @@ export default function AccountPage() {
         </button>
       </div>
 
+      <form className="panel" style={{ marginTop: "1rem" }} onSubmit={saveProfile}>
+        <h2 style={{ marginTop: 0 }}>Profile</h2>
+        <div className="form-grid">
+          <label className="field">
+            First name
+            <input
+              value={profile.firstName}
+              onChange={(e) => setProfile({ ...profile, firstName: e.target.value })}
+              required
+              autoComplete="given-name"
+            />
+          </label>
+          <label className="field">
+            Last name
+            <input
+              value={profile.lastName}
+              onChange={(e) => setProfile({ ...profile, lastName: e.target.value })}
+              required
+              autoComplete="family-name"
+            />
+          </label>
+          <label className="field">
+            Phone
+            <input
+              value={profile.phone}
+              onChange={(e) => setProfile({ ...profile, phone: e.target.value })}
+              autoComplete="tel"
+              placeholder="+234…"
+            />
+          </label>
+        </div>
+        <p style={{ color: "var(--muted)", fontSize: "0.88rem" }}>
+          Your email ({user.email}) is your account identity and can&apos;t be changed here.
+        </p>
+        {error && <div className="error-box">{error}</div>}
+        {profileNotice && (
+          <div className="notice notice-sky" role="status">
+            {profileNotice}
+          </div>
+        )}
+        <button type="submit" className="btn btn-primary" disabled={busy}>
+          {busy ? "Saving…" : "Save profile"}
+        </button>
+      </form>
+
       {bookings.length === 0 && (
         <div className="empty-state">
           No bookings on this account yet. <Link href="/">Search for a flight</Link> — bookings you make
@@ -225,6 +424,37 @@ export default function AccountPage() {
             {b.seats === 1 ? "" : "s"} · {formatMoney(b.totalAmount, b.currency)}
             {b.checkIn ? ` · Seat ${b.checkIn.seat} · Gate ${b.checkIn.gate}` : ""}
           </p>
+          {b.tickets && b.tickets.length > 0 && (
+            <div style={{ marginTop: "0.7rem" }}>
+              <strong style={{ fontSize: "0.92rem" }}>Tickets &amp; boarding passes</strong>
+              <ul style={{ margin: "0.35rem 0 0", paddingLeft: "1.1rem" }}>
+                {b.tickets.map((t) => {
+                  const pass = b.boardingPasses?.find((bp) => bp.ticketNumber === t.ticketNumber);
+                  return (
+                    <li key={t.ticketNumber}>
+                      {t.ticketNumber}
+                      {t.passenger ? ` — ${t.passenger.firstName} ${t.passenger.lastName}` : ""} ·{" "}
+                      {t.status === "VOID" ? (
+                        <span className="badge badge-red">VOID</span>
+                      ) : t.validForTravel ? (
+                        <span className="badge badge-green">Valid for travel</span>
+                      ) : (
+                        <span className="badge badge-amber">
+                          {t.payment?.provider === "PAYSTACK" ? "Payment not collected yet" : "Payment not collected — stub"}
+                        </span>
+                      )}
+                      {pass
+                        ? ` · Boarding pass: seat ${pass.seat ?? "lap infant"}, gate ${pass.gate}${pass.boardedAt ? " · Boarded" : ""}`
+                        : ""}{" "}
+                      <a className="linklike" href={ticketPdfUrl(t.ticketNumber)}>
+                        PDF
+                      </a>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
           <p style={{ margin: "0.7rem 0 0" }}>
             <Link className="linklike" href={`/manage?ref=${b.reference}`}>
               {b.status === "CHECKED_IN" ? "View boarding pass →" : "Manage / check in →"}
@@ -232,6 +462,175 @@ export default function AccountPage() {
           </p>
         </section>
       ))}
+
+      <section className="panel" style={{ marginTop: "1rem" }}>
+        <h2 style={{ marginTop: 0 }}>
+          Notifications{" "}
+          {unreadCount > 0 && <span className="badge badge-amber">{unreadCount} unread</span>}
+        </h2>
+        {notifications.length === 0 && (
+          <p style={{ color: "var(--muted)", margin: 0 }}>
+            Nothing yet — booking confirmations, payment receipts, flight updates and support replies
+            will appear here.
+          </p>
+        )}
+        <ul style={{ margin: 0, paddingLeft: "1.1rem" }}>
+          {notifications.map((n) => (
+            <li key={n.id} style={{ marginBottom: "0.55rem", opacity: n.readAt ? 0.75 : 1 }}>
+              <strong>{n.subject}</strong>{" "}
+              <span style={{ color: "var(--muted)", fontSize: "0.85rem" }}>
+                {formatDate(n.createdAt)} · {formatTime(n.createdAt)}
+              </span>
+              <div style={{ whiteSpace: "pre-wrap", fontSize: "0.92rem", marginTop: "0.2rem" }}>{n.body}</div>
+              {!n.readAt && (
+                <button type="button" className="linklike" onClick={() => void markRead(n.id)}>
+                  Mark as read
+                </button>
+              )}
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      <section className="panel" style={{ marginTop: "1rem" }}>
+        <h2 style={{ marginTop: 0 }}>Support</h2>
+        {supportNotice && (
+          <div className="notice notice-sky" role="status" style={{ marginBottom: "0.8rem" }}>
+            {supportNotice}
+          </div>
+        )}
+        {supportTickets.length === 0 && (
+          <p style={{ color: "var(--muted)" }}>You have no support tickets yet.</p>
+        )}
+        {supportTickets.length > 0 && (
+          <ul style={{ margin: "0 0 1rem", paddingLeft: "1.1rem" }}>
+            {supportTickets.map((t) => (
+              <li key={t.id} style={{ marginBottom: "0.4rem" }}>
+                <button type="button" className="linklike" onClick={() => void viewTicket(t.id)}>
+                  {t.reference} — {t.subject}
+                </button>{" "}
+                <span className={`badge ${t.status === "OPEN" ? "badge-amber" : t.status === "IN_PROGRESS" ? "badge-sky" : "badge-green"}`}>
+                  {t.status}
+                </span>{" "}
+                <span style={{ color: "var(--muted)", fontSize: "0.85rem" }}>
+                  {t.type}
+                  {t.bookingReference ? ` · booking ${t.bookingReference}` : ""} · {t.messageCount ?? 0} message
+                  {t.messageCount === 1 ? "" : "s"}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+
+        {staffQueue.length > 0 && (
+          <div style={{ marginBottom: "1rem" }}>
+            <h3 style={{ margin: "0 0 0.5rem" }}>Support queue (staff)</h3>
+            <ul style={{ margin: 0, paddingLeft: "1.1rem" }}>
+              {staffQueue.map((t) => (
+                <li key={t.id} style={{ marginBottom: "0.4rem" }}>
+                  <button type="button" className="linklike" onClick={() => void viewTicket(t.id)}>
+                    {t.reference} — {t.subject}
+                  </button>{" "}
+                  <span className={`badge ${t.status === "OPEN" ? "badge-amber" : t.status === "IN_PROGRESS" ? "badge-sky" : "badge-green"}`}>
+                    {t.status}
+                  </span>{" "}
+                  <span style={{ color: "var(--muted)", fontSize: "0.85rem" }}>
+                    {t.passenger ? `${t.passenger.firstName} ${t.passenger.lastName} (${t.passenger.email})` : ""}
+                    {t.bookingReference ? ` · booking ${t.bookingReference}` : ""}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {openTicket && (
+          <div style={{ borderTop: "1px solid var(--border, #d7e0ec)", paddingTop: "0.9rem", marginBottom: "1rem" }}>
+            <h3 style={{ margin: "0 0 0.4rem" }}>
+              {openTicket.reference} — {openTicket.subject}{" "}
+              <span className="badge badge-amber">{openTicket.status}</span>
+            </h3>
+            <div style={{ display: "grid", gap: "0.6rem", marginBottom: "0.8rem" }}>
+              {(openTicket.messages ?? []).map((m) => (
+                <div key={m.id} style={{ fontSize: "0.93rem" }}>
+                  <strong>
+                    {m.authorId === user.id
+                      ? "You"
+                      : openTicket.passenger && m.authorId === openTicket.passenger.id
+                        ? `${openTicket.passenger.firstName} ${openTicket.passenger.lastName}`
+                        : "Skyline Air support"}
+                  </strong>{" "}
+                  <span style={{ color: "var(--muted)", fontSize: "0.82rem" }}>
+                    {formatDate(m.createdAt)} · {formatTime(m.createdAt)}
+                  </span>
+                  <div style={{ whiteSpace: "pre-wrap" }}>{m.body}</div>
+                </div>
+              ))}
+            </div>
+            <form onSubmit={sendReply} style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+              <input
+                value={replyDraft}
+                onChange={(e) => setReplyDraft(e.target.value)}
+                placeholder="Write a reply…"
+                style={{ flex: "1 1 260px" }}
+                required
+              />
+              <button type="submit" className="btn btn-primary btn-sm">
+                Send reply
+              </button>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setOpenTicket(null)}>
+                Close
+              </button>
+            </form>
+          </div>
+        )}
+
+        <form onSubmit={createTicket}>
+          <h3 style={{ margin: "0 0 0.5rem" }}>Contact support</h3>
+          <div className="form-grid">
+            <label className="field">
+              Type
+              <select value={ticketForm.type} onChange={(e) => setTicketForm({ ...ticketForm, type: e.target.value })}>
+                {SUPPORT_TICKET_TYPES.map((t) => (
+                  <option key={t} value={t}>
+                    {t.replace(/_/g, " ")}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="field">
+              Booking reference (optional)
+              <input
+                value={ticketForm.bookingReference}
+                onChange={(e) => setTicketForm({ ...ticketForm, bookingReference: e.target.value })}
+                placeholder="SKY-XXXXXX"
+              />
+            </label>
+          </div>
+          <label className="field">
+            Subject
+            <input
+              value={ticketForm.subject}
+              onChange={(e) => setTicketForm({ ...ticketForm, subject: e.target.value })}
+              required
+              maxLength={140}
+            />
+          </label>
+          <label className="field">
+            Message
+            <textarea
+              value={ticketForm.message}
+              onChange={(e) => setTicketForm({ ...ticketForm, message: e.target.value })}
+              required
+              rows={4}
+              maxLength={5000}
+            />
+          </label>
+          <button type="submit" className="btn btn-primary" style={{ marginTop: "0.6rem" }}>
+            Open ticket
+          </button>
+        </form>
+      </section>
     </main>
   );
 }

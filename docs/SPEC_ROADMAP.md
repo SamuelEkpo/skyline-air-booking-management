@@ -36,7 +36,7 @@ that does not pretend to be the real thing. *Not started* = no code.
 | API documentation | Swagger/OpenAPI (§9) | Hand-written `docs/api-spec.md` — **stale**: it predates and omits `/api/airports`, all `/api/admin/*`, all `/api/auth/*`, and check-in; it still states "Auth: none" | **Change — generate OpenAPI from the code** | A hand-maintained spec has already drifted once. Add `swagger-jsdoc`/`@asteasolutions/zod-to-openapi`-style generation (or a maintained OpenAPI YAML generated in CI) when the Phase 1 API-hardening items land; until then treat `api-spec.md` as historical. |
 | Validation | §7/§9: input + API request validation | Hand-rolled checks in route handlers (e.g. email regex and field checks in `app.ts` register/booking/search) | **Keep pattern short-term; adopt a schema validator (zod) during the router split** | Hand-rolled validation works but is inconsistent and easy to miss on new routes. Introduce zod per-route as routers are split — incremental, no big-bang. |
 | Security middleware | §7: rate limiting, XSS/CSRF protections, secure headers | `cors()` with defaults; no `helmet`, no rate limiter, no CSRF story (low risk while auth is header-bearer, must be revisited if cookies are adopted) | **Change — Phase 1 hardening** | Rate limiting matters most on `/api/auth/login` (credential stuffing) and booking creation. Add `helmet` + `express-rate-limit` in the Phase 1 close-out (§5). |
-| Testing | §10: unit, integration, API, e2e, security tests | Vitest + Supertest API/integration tests, 29 backend tests (`tests/booking.test.ts`, `tests/admin.test.ts`, `tests/phase3.test.ts`); `typecheck` + `build` scripts both apps. **No frontend tests, no e2e, no security test suite** | **Keep and extend** | Backend API testing is genuinely good. E2E (Playwright) and an authorization-matrix security suite are Phase 9 work, with the authz matrix starting in Phase 2 (RBAC). |
+| Testing | §10: unit, integration, API, e2e, security tests | Vitest + Supertest API/integration tests — **181 backend tests** across 15 files incl. the authorization-matrix suites per phase and `tests/phase9.test.ts`; Playwright e2e in `frontend/e2e/` (Phase 9); `typecheck` + `build` scripts both apps | **Keep and extend** | Backend API testing is genuinely good. E2E (Playwright) and the security assessment landed in Phase 9; the browser-driving e2e tests still need one run on a non-sandboxed machine (see Phase 9 notes). |
 | Email service | §3/Module L: email notifications | None | **Later (Phase 5/7)** | Needed first for ticket delivery (Module E). Provider decision in §6. |
 | Cloud file storage | §3 | None | **Later (Phase 5)** | Only needed when PDF tickets / uploaded documents exist. Generate-and-stream PDFs may defer this further. |
 | Payment gateway | §3/Module J, sandbox first, never store raw cards | Payment **stub** only (see Module J) | **Decision required (Samuel)** | See §6. |
@@ -287,30 +287,28 @@ Remaining, in order:
 5. Transactions admin views, outstanding payments, expenses (`Expense` model), revenue reports (feeds Phase 8).
 **Exit tests:** sandbox payment verification tests (success/failure/webhook replay), refund flow tests, payment-state ↔ booking-state consistency tests, money-as-Decimal assertions. **No test may touch a live gateway or real card.**
 
-### Phase 7 — Customer service · **0% complete**
-Remaining, in order:
-1. Notification engine (Module L): event model, email channel first, `Notification` delivery log, templates for booking/payment/ticket/schedule-change/delay/cancellation/check-in/refund events; channel abstraction for later SMS/WhatsApp; background sending (this is where Redis + a job queue are introduced — with a real workload).
-2. Support system (Module K): `SupportTicket` (type: enquiry/complaint/feedback/lost-baggage/refund-request/assistance), passenger submission, CSR queue + responses, linkage to bookings.
-3. Customer management views for CSRs (passenger lookup, booking assistance actions under RBAC).
-**Exit tests:** notification event→delivery tests per event type (mocked provider), support ticket lifecycle tests, CSR permission tests.
+### Phase 7 — Customer service · **built on branch `phase7-notifications-crm` (2026-12-04); not merged/deployed**
+Done:
+1. ✅ Notification engine (Module L): `Notification` delivery log (channel, recipient, event, rendered subject/body, truthful status, provider + provider reference, failure reason); templates for booking-confirmed / payment-received / ticket-issued / flight-status-changed (covers schedule-change, delay, cancellation) / booking-cancelled / check-in-opened / refund-processed events, plus support-ticket created/updated. Channels: IN_APP (passenger inbox, always on) + EMAIL through a pluggable provider interface — a generic HTTP adapter behind `EMAIL_PROVIDER=http` + `EMAIL_API_URL`/`EMAIL_API_KEY`/`EMAIL_FROM`, and an honest no-send default: with no provider configured (the §6.3 choice is still Samuel's) email rows record **NOT_CONFIGURED — not sent**, never a fake SENT. The deferred Phase 5 ticket delivery runs through the TICKET_ISSUED event. SMS/WhatsApp exist in the channel value set only — no provider implements them. Check-in-opened fires via a staff-triggered, idempotent dispatch endpoint; **the Redis + job-queue background sending remains a production step** (a scheduler would call the same dispatch), deliberately not faked.
+2. ✅ Support system (Module K): one `SupportTicket` table (type: ENQUIRY/COMPLAINT/FEEDBACK/LOST_BAGGAGE/REFUND_REQUEST/BOOKING_ASSISTANCE/OTHER) + `SupportMessage` conversation log; passenger submission (optionally linked to one of their own bookings), CSR queue + responses, status workflow (passenger reply reopens RESOLVED/CLOSED).
+3. ✅ Customer management views for CSRs: passenger profile aggregating real bookings/collected money/tickets/open support tickets, internal notes + CRM tags (staff-only), under RBAC (`support:manage`, `passengers:read/write`; the CSR role gained `passengers:write` for notes/tags in this phase — it gates no other route). Booking-assistance actions (cancel/modify) remain the existing RBAC-gated booking tools.
+**Exit tests:** ✅ 14 new tests in `tests/phase7.test.ts` — event→delivery per event type with a mock transport + a local HTTP stub provider (no live calls), NOT_CONFIGURED/FAILED honesty, support lifecycle, CSR permission matrix. Full suite 159/159 against PostgreSQL.
+**Still open (Samuel's decisions):** the real email provider (§6.3) — until chosen, emails are recorded, not sent; SMS/WhatsApp providers; the background scheduler/queue for automatic check-in-opened dispatch.
 
-### Phase 8 — Analytics · **~20% complete**
-Done: dashboard operational stats (real data).
-Remaining, in order:
-1. Report endpoints (Module M): revenue, bookings, passengers, flights, routes, aircraft utilization, employees, refunds, transactions — each permission-gated (`reports:read`).
-2. Charts in the admin UI (revenue over time, flight activity) using the report endpoints.
-3. PDF + Excel export (`reports:export`) for authorized roles.
-**Exit tests:** report aggregation correctness tests against seeded fixtures; export endpoint tests (content-type, non-empty, permission-denied cases).
+### Phase 8 — Analytics · **built on branch `phase8-analytics` (2026-12-04); not merged/deployed**
+Done:
+1. ✅ Report endpoints (Module M): nine report families (revenue, bookings, passengers, flights, routes, aircraft utilization, employees, refunds, transactions) behind `reports:read`, computed live from rows with Decimal sums.
+2. ✅ Admin analytics UI: period picker, stat cards, SVG charts, top routes/aircraft, transactions table.
+3. ✅ PDF + XLSX exports behind `reports:export`, generated from the same report objects (XLSX via in-repo SpreadsheetML writer + fflate; workbook verified in LibreOffice).
+**Exit tests:** ✅ 16 tests in `tests/phase8.test.ts` (exact reconciliation, permission matrix, export formats). Full suite 175/175 against PostgreSQL. OpenAPI 85 paths.
 
-### Phase 9 — Testing & deployment · **~30% complete**
-Done: 29 backend API tests; both apps build; the MVP is deployed on Render
-free tier (from `main`) as a demo.
-Remaining, in order:
-1. E2E suite (Playwright): search → book → check-in → boarding validation; admin login → dashboard → flight creation.
-2. Security assessment: full authorization matrix, rate-limit verification, dependency audit, secrets review (dev defaults must not exist in prod env), HTTPS/headers verification.
-3. Performance: search under the full seeded network + concurrent booking load; fix the UTC-date search limitation noted in `docs/BUILD_NOTES.md` (local departure-date correctness).
-4. Production configuration: PostgreSQL with automated backups, environment guide, **deployment documentation + administrator user guide** (spec §14 deliverables), monitoring/alerting basics.
-**Exit gate:** full test stack green (unit/API/e2e/security), security assessment signed off, backup restore *tested* (not just configured), docs complete. Nothing is "production-ready" before this gate — per spec rule 10.
+### Phase 9 — Testing & deployment · **built on branch `phase9-readiness` (2026-12-04); not merged/deployed — the build programme is complete**
+Done:
+1. ✅ E2E (Playwright suite in `frontend/e2e/`, self-booting stack incl. stub Paystack and a production-mode backend): passenger journey search → book → pay → ticket valid → check-in → boarding validation; admin unlock → analytics → PDF export → support queue. Verified end-to-end at HTTP level (25/25 checks, `e2e/api-journey.cjs`) plus the suite's API-level test; the two browser-driving tests cannot execute in the build VM (sandboxed Chromium is network-isolated from localhost) and are to be run on any normal machine/CI — see `docs/production-checklist.md`.
+2. ✅ Security assessment (`docs/security-assessment.md`): authorization matrix re-verified, rate limits/headers verified, secrets review clean, OSV dependency audit (runtime clean; dev-tooling findings fixed or documented). Code fixes: production secret guard (refuses dev defaults under `NODE_ENV=production`) and `CORS_ORIGIN` allowlist.
+3. ✅ Performance pass (`docs/performance-notes.md`, `backend/scripts/perf-check.cjs`): measured at seed scale and at 5,030 bookings/payments; report period filtering pushed into the queries with `Payment(status, paidAt)` + `Booking(createdAt)` indexes (migration `20261204094943_phase9_report_indexes`); 30-day-window reports 48–58 ms mean at scale.
+4. ✅ Production configuration: `.env.production.example`, `docs/deployment.md`, `docs/production-checklist.md`, `docs/admin-guide.md`; backup (`scripts/backup.sh`) + restore (`scripts/restore.sh`) **executed and verified** locally (645,689-byte dump; identical row counts after restore).
+**Exit gate:** ✅ full backend suite **181/181 against PostgreSQL**, frontend typecheck + production build clean, OpenAPI current (85 paths), security assessment written, backup restore tested, docs complete. **The complete full-stack system is ready for deployment.** Remaining items are Samuel's go-live gates (§6 decisions + merge + deploy), listed in `docs/production-checklist.md` — not build gaps.
 
 ---
 

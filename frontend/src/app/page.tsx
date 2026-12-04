@@ -5,10 +5,18 @@ import Link from "next/link";
 import {
   Airport,
   Booking,
+  FareClass,
   Flight,
+  PassengerType,
+  SeatMap,
+  SeatMapEntry,
   api,
   airportCity,
   datePlus,
+  fareClassLabel,
+  FARE_CLASSES,
+  PASSENGER_TYPES,
+  PASSENGER_TYPE_MULTIPLIERS,
   fetchAirports,
   formatDate,
   formatDuration,
@@ -16,6 +24,65 @@ import {
   formatTime,
   FALLBACK_AIRPORTS,
 } from "../lib/api";
+
+// Phase 4 — seat picker for one cabin zone of a flight's seat map.
+// Seats are optional at booking: anything not picked here is assigned
+// at check-in. Taken seats are disabled; only the booked class's zone
+// is shown (the server validates the zone again on submit).
+function SeatPicker({
+  map,
+  fareClass,
+  selected,
+  max,
+  onToggle,
+}: {
+  map: SeatMap;
+  fareClass: FareClass;
+  selected: string[];
+  max: number;
+  onToggle: (seat: string) => void;
+}) {
+  const zone = map.seats.filter((s) => s.fareClass === fareClass);
+  const rows = new Map<number, SeatMapEntry[]>();
+  for (const s of zone) {
+    const row = parseInt(s.seat, 10);
+    rows.set(row, [...(rows.get(row) ?? []), s]);
+  }
+  return (
+    <div className="seat-picker">
+      <div className="seat-picker-head">
+        Choose seats — {fareClassLabel(fareClass)} cabin · {selected.length}/{max} picked
+        <span>Optional: skip and seats are assigned at check-in.</span>
+      </div>
+      {[...rows.entries()].map(([row, seats]) => (
+        <div className="seat-row" key={row}>
+          <span className="seat-row-num">{row}</span>
+          {seats.map((s) => {
+            const isSelected = selected.includes(s.seat);
+            return (
+              <button
+                type="button"
+                key={s.seat}
+                className={`seat-btn${isSelected ? " selected" : ""}${s.status === "TAKEN" ? " taken" : ""}`}
+                disabled={s.status === "TAKEN"}
+                onClick={() => onToggle(s.seat)}
+                title={s.status === "TAKEN" ? `Seat ${s.seat} (taken)` : `Seat ${s.seat}`}
+                aria-pressed={isSelected}
+              >
+                {s.seat.slice(-1)}
+              </button>
+            );
+          })}
+        </div>
+      ))}
+      <div className="seat-legend">
+        <span><span className="seat-swatch" /> Available</span>
+        <span><span className="seat-swatch selected" /> Your pick</span>
+        <span><span className="seat-swatch taken" /> Taken</span>
+      </div>
+    </div>
+  );
+}
 
 function FlightCard({
   flight,
@@ -65,7 +132,13 @@ function FlightCard({
       <div className="flight-side">
         <div className="price">
           {formatMoney(flight.price, flight.currency)}
-          <small>per passenger</small>
+          <small>per passenger · Economy</small>
+          {flight.fareClasses && (
+            <small>
+              Business {formatMoney(flight.fareClasses.find((c) => c.fareClass === "BUSINESS")?.price ?? flight.price, flight.currency)}
+              {" · "}First {formatMoney(flight.fareClasses.find((c) => c.fareClass === "FIRST")?.price ?? flight.price, flight.currency)}
+            </small>
+          )}
         </div>
         <button type="button" className="btn btn-gold btn-sm" onClick={onSelect}>
           {selected ? "Selected ✓" : "Select flight"}
@@ -90,10 +163,17 @@ export default function HomePage() {
   const [selectedOut, setSelectedOut] = useState<Flight | null>(null);
   const [selectedRet, setSelectedRet] = useState<Flight | null>(null);
 
-  const [firstName, setFirstName] = useState("");
-  const [lastName, setLastName] = useState("");
+  // Phase 4 booking state: the contact email/phone belong to the
+  // booker; every traveller is named individually with a type.
   const [email, setEmail] = useState("");
   const [phone, setPhone] = useState("");
+  const [fareClass, setFareClass] = useState<FareClass>("ECONOMY");
+  const [travellers, setTravellers] = useState<
+    { firstName: string; lastName: string; type: PassengerType }[]
+  >([{ firstName: "", lastName: "", type: "ADULT" }]);
+  const [seatMap, setSeatMap] = useState<SeatMap | null>(null);
+  const [selectedSeats, setSelectedSeats] = useState<string[]>([]);
+  const [duplicate, setDuplicate] = useState<{ message: string; duplicateOf?: string } | null>(null);
   const [bookingBusy, setBookingBusy] = useState(false);
   const [bookings, setBookings] = useState<Booking[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -103,6 +183,56 @@ export default function HomePage() {
   useEffect(() => {
     fetchAirports().then(setAirports);
   }, []);
+
+  // Keep one traveller row per passenger chosen in the search form.
+  useEffect(() => {
+    setTravellers((prev) => {
+      const next = [...prev];
+      while (next.length < passengers) next.push({ firstName: "", lastName: "", type: "ADULT" });
+      return next.slice(0, passengers);
+    });
+  }, [passengers]);
+
+  // Load the seat map whenever the outbound flight changes; picked
+  // seats never carry across flights or cabins.
+  useEffect(() => {
+    setSelectedSeats([]);
+    setDuplicate(null);
+    if (!selectedOut) {
+      setSeatMap(null);
+      return;
+    }
+    let live = true;
+    api<SeatMap>(`/api/flights/${selectedOut.id}/seats`)
+      .then((m) => {
+        if (live) setSeatMap(m);
+      })
+      .catch(() => {
+        if (live) setSeatMap(null);
+      });
+    return () => {
+      live = false;
+    };
+  }, [selectedOut]);
+
+  useEffect(() => {
+    setSelectedSeats([]);
+  }, [fareClass]);
+
+  const seatedTravellers = travellers.filter((t) => t.type !== "INFANT");
+  const seatedCount = seatedTravellers.length;
+
+  function toggleSeat(seat: string) {
+    setSelectedSeats((prev) => {
+      if (prev.includes(seat)) return prev.filter((s) => s !== seat);
+      if (prev.length >= seatedCount) return prev;
+      return [...prev, seat];
+    });
+  }
+
+  function setTraveller(i: number, patch: Partial<{ firstName: string; lastName: string; type: PassengerType }>) {
+    setTravellers((prev) => prev.map((t, idx) => (idx === i ? { ...t, ...patch } : t)));
+  }
 
   useEffect(() => {
     if (selectedOut) bookingRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -143,6 +273,72 @@ export default function HomePage() {
     }
   }
 
+  async function submitBooking(allowDuplicate: boolean) {
+    if (!selectedOut) return;
+    setBookingBusy(true);
+    setError(null);
+    try {
+      // The booker/contact is the first traveller; seat picks attach to
+      // seated travellers in order (infants hold no seat). The return
+      // leg books the same travellers and class; seats there are
+      // assigned at check-in.
+      const contact = {
+        firstName: travellers[0]?.firstName ?? "",
+        lastName: travellers[0]?.lastName ?? "",
+        email,
+        phone: phone || undefined,
+      };
+      let seatedIdx = -1;
+      const paxWithSeats = travellers.map((t) => {
+        if (t.type === "INFANT") return { ...t };
+        seatedIdx += 1;
+        const seat = selectedSeats[seatedIdx];
+        return seat ? { ...t, seat } : { ...t };
+      });
+      const paxNoSeats = travellers.map((t) => ({ ...t }));
+      const made: Booking[] = [];
+      made.push(
+        await api<Booking>("/api/bookings", {
+          method: "POST",
+          body: JSON.stringify({
+            flightId: selectedOut.id,
+            fareClass,
+            passengers: paxWithSeats,
+            passenger: contact,
+            allowDuplicate: allowDuplicate || undefined,
+          }),
+        }),
+      );
+      if (tripType === "ROUND_TRIP" && selectedRet) {
+        made.push(
+          await api<Booking>("/api/bookings", {
+            method: "POST",
+            body: JSON.stringify({
+              flightId: selectedRet.id,
+              fareClass,
+              passengers: paxNoSeats,
+              passenger: contact,
+              allowDuplicate: allowDuplicate || undefined,
+            }),
+          }),
+        );
+      }
+      setBookings(made);
+      setDuplicate(null);
+    } catch (err) {
+      const e = err as Error & { code?: string; duplicateOf?: string };
+      if (e.code === "DUPLICATE_BOOKING" && !allowDuplicate) {
+        // Not a dead end: show what it duplicates and let the passenger
+        // confirm the second booking is intentional.
+        setDuplicate({ message: e.message, duplicateOf: e.duplicateOf });
+      } else {
+        setError(err instanceof Error ? err.message : "Booking failed. Please try again.");
+      }
+    } finally {
+      setBookingBusy(false);
+    }
+  }
+
   async function book(e: React.FormEvent) {
     e.preventDefault();
     if (!selectedOut) return;
@@ -150,36 +346,22 @@ export default function HomePage() {
       setError("Please select a return flight as well, or switch to one-way.");
       return;
     }
-    setBookingBusy(true);
-    setError(null);
-    try {
-      const passenger = { firstName, lastName, email, phone: phone || undefined };
-      const made: Booking[] = [];
-      made.push(
-        await api<Booking>("/api/bookings", {
-          method: "POST",
-          body: JSON.stringify({ flightId: selectedOut.id, seats: passengers, passenger }),
-        }),
-      );
-      if (tripType === "ROUND_TRIP" && selectedRet) {
-        made.push(
-          await api<Booking>("/api/bookings", {
-            method: "POST",
-            body: JSON.stringify({ flightId: selectedRet.id, seats: passengers, passenger }),
-          }),
-        );
-      }
-      setBookings(made);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Booking failed. Please try again.");
-    } finally {
-      setBookingBusy(false);
-    }
+    await submitBooking(false);
   }
 
+  // Display estimate from the server's published class fares and the
+  // fare-policy multipliers; the confirmation shows the server's
+  // authoritative total.
+  function classPrice(flight: Flight | null): number {
+    if (!flight) return 0;
+    const info = flight.fareClasses?.find((c) => c.fareClass === fareClass);
+    return info ? Number(info.price) : Number(flight.price);
+  }
+  const perFlightEstimate = (flight: Flight | null) =>
+    travellers.reduce((s, t) => s + classPrice(flight) * PASSENGER_TYPE_MULTIPLIERS[t.type], 0);
   const total =
-    (selectedOut ? Number(selectedOut.price) * passengers : 0) +
-    (tripType === "ROUND_TRIP" && selectedRet ? Number(selectedRet.price) * passengers : 0);
+    perFlightEstimate(selectedOut) +
+    (tripType === "ROUND_TRIP" && selectedRet ? perFlightEstimate(selectedRet) : 0);
   const currency = selectedOut?.currency ?? "NGN";
 
   return (
@@ -354,27 +536,95 @@ export default function HomePage() {
               </p>
               <div className="form-grid">
                 <label className="field">
-                  First name
-                  <input value={firstName} onChange={(e) => setFirstName(e.target.value)} required autoComplete="given-name" />
+                  Cabin class
+                  <select value={fareClass} onChange={(e) => setFareClass(e.target.value as FareClass)}>
+                    {FARE_CLASSES.map((c) => {
+                      const info = selectedOut.fareClasses?.find((x) => x.fareClass === c.value);
+                      const soldOut = info ? info.available < seatedCount : false;
+                      return (
+                        <option key={c.value} value={c.value} disabled={soldOut}>
+                          {c.label}
+                          {info ? ` — ${formatMoney(info.price, currency)} per adult${soldOut ? " (sold out)" : ` · ${info.available} left`}` : ""}
+                        </option>
+                      );
+                    })}
+                  </select>
                 </label>
                 <label className="field">
-                  Last name
-                  <input value={lastName} onChange={(e) => setLastName(e.target.value)} required autoComplete="family-name" />
-                </label>
-                <label className="field">
-                  Email
+                  Contact email
                   <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} required autoComplete="email" />
                 </label>
                 <label className="field">
-                  Phone (optional)
+                  Contact phone (optional)
                   <input type="tel" value={phone} onChange={(e) => setPhone(e.target.value)} autoComplete="tel" />
                 </label>
               </div>
+
+              {travellers.map((t, i) => (
+                <div className="form-grid" key={i} style={{ marginTop: "0.8rem" }}>
+                  <label className="field">
+                    Passenger {i + 1} — first name
+                    <input
+                      value={t.firstName}
+                      onChange={(e) => setTraveller(i, { firstName: e.target.value })}
+                      required
+                      autoComplete={i === 0 ? "given-name" : "off"}
+                    />
+                  </label>
+                  <label className="field">
+                    Passenger {i + 1} — last name
+                    <input
+                      value={t.lastName}
+                      onChange={(e) => setTraveller(i, { lastName: e.target.value })}
+                      required
+                      autoComplete={i === 0 ? "family-name" : "off"}
+                    />
+                  </label>
+                  <label className="field">
+                    Passenger {i + 1} — type
+                    <select value={t.type} onChange={(e) => setTraveller(i, { type: e.target.value as PassengerType })}>
+                      {PASSENGER_TYPES.map((pt) => (
+                        <option key={pt.value} value={pt.value}>
+                          {pt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              ))}
+              <p style={{ color: "var(--muted)", fontSize: "0.88rem" }}>
+                Children pay 75% of the class fare; infants pay 10% and travel on an adult&apos;s lap
+                (no seat, one infant per adult). These are Skyline&apos;s published fare rules — the
+                server applies them and the confirmation shows the exact total.
+              </p>
+
+              {seatMap && seatedCount > 0 && (
+                <SeatPicker map={seatMap} fareClass={fareClass} selected={selectedSeats} max={seatedCount} onToggle={toggleSeat} />
+              )}
+              {tripType === "ROUND_TRIP" && selectedRet && (
+                <p style={{ color: "var(--muted)", fontSize: "0.88rem" }}>
+                  Seat picks apply to the outbound flight; return seats are assigned at check-in.
+                </p>
+              )}
+
+              {duplicate && (
+                <div className="notice notice-amber" role="alert" style={{ display: "flex", gap: "0.7rem", alignItems: "center", flexWrap: "wrap" }}>
+                  <span style={{ fontWeight: 600 }}>{duplicate.message}</span>
+                  <button type="button" className="btn btn-gold btn-sm" disabled={bookingBusy} onClick={() => void submitBooking(true)}>
+                    Book anyway
+                  </button>
+                  <button type="button" className="btn btn-ghost btn-sm" onClick={() => setDuplicate(null)}>
+                    Review details
+                  </button>
+                </div>
+              )}
+
               <div className="summary-box">
                 <span>
-                  {passengers} passenger{passengers === 1 ? "" : "s"} · {tripType === "ROUND_TRIP" && selectedRet ? "round trip" : "one way"}
+                  {passengers} passenger{passengers === 1 ? "" : "s"} · {fareClassLabel(fareClass)} ·{" "}
+                  {tripType === "ROUND_TRIP" && selectedRet ? "round trip" : "one way"}
                 </span>
-                <span>Total: {formatMoney(total, currency)}</span>
+                <span>Estimated total: {formatMoney(total, currency)}</span>
               </div>
               <div className="notice notice-amber">
                 Demo checkout — payment is a stub in this build. No card is requested and no money will be
@@ -414,9 +664,26 @@ export default function HomePage() {
                   <dd>
                     {formatDate(b.flight.departureAt)} at {formatTime(b.flight.departureAt)}
                   </dd>
-                  <dt>Passenger</dt>
+                  <dt>Class</dt>
+                  <dd>{fareClassLabel(b.fareClass)}</dd>
+                  <dt>Travellers</dt>
                   <dd>
-                    {b.passenger.firstName} {b.passenger.lastName} · {b.seats} seat{b.seats === 1 ? "" : "s"}
+                    {b.passengers && b.passengers.length > 0 ? (
+                      <ul style={{ margin: 0, paddingLeft: "1.1rem" }}>
+                        {b.passengers.map((p) => (
+                          <li key={p.id}>
+                            {p.firstName} {p.lastName} — {PASSENGER_TYPES.find((pt) => pt.value === p.type)?.label ?? p.type}
+                            {p.seat ? ` · Seat ${p.seat}` : p.type === "INFANT" ? " · Lap infant" : " · Seat at check-in"}
+                            {" · "}
+                            {formatMoney(p.fareAmount, b.currency)}
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <>
+                        {b.passenger.firstName} {b.passenger.lastName} · {b.seats} seat{b.seats === 1 ? "" : "s"}
+                      </>
+                    )}
                   </dd>
                   <dt>Total</dt>
                   <dd>

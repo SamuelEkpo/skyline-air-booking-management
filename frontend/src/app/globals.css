@@ -784,3 +784,32 @@ table.data tbody tr:hover { background: #f6fbfe; }
   .boarding-pass { flex-direction: column; }
   .boarding-pass-stub { border-left: none; border-top: 2px dashed var(--line); flex-basis: auto; }
 }
+
+/* Phase 4 — seat picker (booking-time seat selection) */
+.seat-picker {
+  margin-top: 1rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 1rem 1.1rem;
+  background: var(--bg);
+}
+.seat-picker-head { font-weight: 700; color: var(--navy-800); display: flex; flex-wrap: wrap; gap: 0.4rem 0.8rem; align-items: baseline; }
+.seat-picker-head span { font-weight: 400; color: var(--muted); font-size: 0.86rem; }
+.seat-row { display: flex; align-items: center; gap: 0.35rem; margin-top: 0.45rem; flex-wrap: wrap; }
+.seat-row-num { width: 1.6rem; text-align: right; color: var(--muted); font-size: 0.82rem; font-weight: 600; margin-right: 0.3rem; }
+.seat-btn {
+  width: 2rem; height: 2rem;
+  border-radius: 8px 8px 3px 3px;
+  border: 1px solid var(--sky-600);
+  background: var(--sky-100);
+  color: var(--navy-800);
+  font-weight: 700; font-size: 0.82rem;
+  cursor: pointer;
+}
+.seat-btn:hover:not(:disabled) { background: var(--sky-500); color: #fff; }
+.seat-btn.selected { background: var(--gold); border-color: var(--gold); color: var(--navy-900); }
+.seat-btn.taken, .seat-btn:disabled { background: var(--line); border-color: var(--line); color: var(--muted); cursor: not-allowed; }
+.seat-legend { display: flex; gap: 1rem; margin-top: 0.7rem; color: var(--muted); font-size: 0.82rem; flex-wrap: wrap; }
+.seat-swatch { display: inline-block; width: 0.8rem; height: 0.8rem; border-radius: 3px; background: var(--sky-100); border: 1px solid var(--sky-600); vertical-align: -0.1rem; margin-right: 0.3rem; }
+.seat-swatch.selected { background: var(--gold); border-color: var(--gold); }
+.seat-swatch.taken { background: var(--line); border-color: var(--line); }

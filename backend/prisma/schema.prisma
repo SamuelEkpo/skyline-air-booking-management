@@ -1,22 +1,219 @@
-// Skyline Air — Prisma schema (Phase 2, local development)
+// Skyline Air — Prisma schema (Phase 6: PostgreSQL)
 //
-// This is the Phase 1 design (docs/schema.prisma.draft) promoted to a real
-// schema, with TWO deliberate local-dev adaptations for SQLite, which Prisma's
-// SQLite connector does not support natively:
-//   1. Enums -> String fields with the same values/defaults
-//      (UserRole, FlightStatus, BookingStatus, PaymentStatus in the design).
-//   2. Decimal money -> Float (price, totalAmount, amount).
-// Production target per README is PostgreSQL: when DATABASE_URL points at
-// Postgres, restore the design schema (enums + Decimal) from
-// docs/schema.prisma.draft. See docs/BUILD_NOTES.md.
+// Phase 6 migration gate (roadmap §1/§5): this schema restores the
+// Phase 1 design (docs/schema.prisma.draft) on PostgreSQL, updated for
+// everything added in Phases 2–5:
+//   - provider postgresql; DATABASE_URL selects the database
+//     (see docs/BUILD_NOTES.md Phase 6 for the rollback note).
+//   - Real enums for every closed status/value set (UserRole,
+//     FlightStatus, BookingStatus, PaymentStatus, ...). The value sets
+//     are the ones the code has always validated against (src/rbac.ts,
+//     src/operations.ts, src/reservations.ts, src/employees.ts).
+//   - Money is Decimal(10,2) — never Float — on Flight.price,
+//     Booking.totalAmount, BookingPassenger.fareAmount,
+//     Ticket.fareAmount, Payment.amount, Refund.amount, Expense.amount.
+//   - Versioned migrations (prisma/migrations) replace `db push`.
+// Application code is unchanged in behaviour: the API layer formats
+// money as strings and compares statuses as strings, which is what
+// made this switch cheap (docs/BUILD_NOTES.md).
 
 generator client {
   provider = "prisma-client-js"
 }
 
 datasource db {
-  provider = "sqlite"
+  provider = "postgresql"
   url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Enums (design draft + Phases 2–5 value sets)
+// ---------------------------------------------------------------------------
+
+// The 15 spec roles (src/rbac.ts ROLES) plus ADMIN, the Phase 3 legacy
+// alias for ADMINISTRATOR kept so existing records/tokens resolve
+// exactly as before (canonicalRole in src/rbac.ts).
+enum UserRole {
+  SUPER_ADMINISTRATOR
+  ADMINISTRATOR
+  OPERATIONS_MANAGER
+  FLIGHT_OPERATIONS_OFFICER
+  AIRPORT_MANAGER
+  CHECK_IN_OFFICER
+  BOARDING_OFFICER
+  FLEET_MANAGER
+  MAINTENANCE_PERSONNEL
+  HR_MANAGER
+  FINANCE_MANAGER
+  CUSTOMER_SERVICE_REPRESENTATIVE
+  PILOT
+  CABIN_CREW
+  PASSENGER
+  ADMIN // legacy alias of ADMINISTRATOR (Phase 3 interim role)
+}
+
+// The spec's eight flight statuses (src/operations.ts FLIGHT_STATUSES).
+enum FlightStatus {
+  SCHEDULED
+  BOARDING
+  DEPARTED
+  IN_TRANSIT
+  LANDED
+  COMPLETED
+  DELAYED
+  CANCELLED
+}
+
+enum BookingStatus {
+  PENDING
+  CONFIRMED
+  CANCELLED
+  CHECKED_IN
+}
+
+// CANCELLED covers a payment voided by a booking cancellation before
+// any money moved (the stub-era behaviour, kept for real PENDING
+// payments too: an initialized-but-unpaid payment on a cancelled
+// booking is cancelled, never "refunded" — no money was taken).
+enum PaymentStatus {
+  PENDING
+  PAID
+  FAILED
+  REFUNDED
+  CANCELLED
+}
+
+enum TicketStatus {
+  ISSUED
+  VOID
+}
+
+enum EmployeeStatus {
+  ACTIVE
+  ON_LEAVE
+  SUSPENDED
+  TERMINATED
+}
+
+// The nine staff categories named in spec Module I (src/employees.ts).
+enum EmployeeCategory {
+  PILOT
+  CABIN_CREW
+  GROUND_OPERATIONS
+  CUSTOMER_SERVICE
+  FLIGHT_OPERATIONS
+  FINANCE
+  HUMAN_RESOURCES
+  ADMINISTRATION
+  MAINTENANCE
+}
+
+// The spec Module G six aircraft statuses (src/operations.ts).
+enum AircraftStatus {
+  AVAILABLE
+  ASSIGNED
+  IN_SERVICE
+  UNDER_MAINTENANCE
+  GROUNDED
+  RETIRED
+}
+
+enum MaintenanceKind {
+  SCHEDULED
+  INSPECTION
+  REPAIR
+}
+
+enum CrewRoleOnFlight {
+  CAPTAIN
+  FIRST_OFFICER
+  CABIN_CREW
+  LEAD_CABIN_CREW
+}
+
+enum PassengerType {
+  ADULT
+  CHILD
+  INFANT
+}
+
+enum FareClass {
+  ECONOMY
+  PREMIUM_ECONOMY
+  BUSINESS
+  FIRST
+}
+
+// Refund workflow (Phase 6, roadmap §5 Phase 6 item 4):
+// REQUESTED → APPROVED → PROCESSED (gateway confirmed the money went
+// back) or FAILED (gateway rejected/errored); REQUESTED → REJECTED.
+// APPROVED is transient in this build: approval executes the gateway
+// refund immediately, so a row rests at PROCESSED or FAILED.
+enum RefundStatus {
+  REQUESTED
+  APPROVED
+  REJECTED
+  PROCESSED
+  FAILED
+}
+
+// Phase 7 — notification engine (spec Module L, roadmap §3/§5).
+// Channels: IN_APP and EMAIL are implemented; SMS and WHATSAPP exist
+// in the value set because the spec requires the channel abstraction
+// to keep them open — no provider implements them yet, and no code
+// path creates SMS/WHATSAPP rows in this phase.
+enum NotificationChannel {
+  IN_APP
+  EMAIL
+  SMS
+  WHATSAPP
+}
+
+// The lifecycle events the engine emits (roadmap §5 Phase 7 item 1:
+// booking / payment / ticket / schedule-change / delay / cancellation
+// / check-in / refund; support events added for Module K workflows).
+enum NotificationEvent {
+  BOOKING_CONFIRMED
+  PAYMENT_RECEIVED
+  TICKET_ISSUED
+  BOOKING_CANCELLED
+  FLIGHT_STATUS_CHANGED
+  CHECK_IN_OPENED
+  REFUND_PROCESSED
+  SUPPORT_TICKET_CREATED
+  SUPPORT_TICKET_UPDATED
+}
+
+// Truthful delivery states (spec §12): SENT only when the channel
+// actually delivered (in-app: the row is in the recipient's inbox;
+// email: the configured provider accepted the message). NOT_CONFIGURED
+// is the honest state of an email attempt when no email provider is
+// configured — the message was NOT sent and the record says so.
+enum NotificationStatus {
+  QUEUED
+  SENT
+  FAILED
+  NOT_CONFIGURED
+}
+
+// Phase 7 — support tickets (spec Module K, roadmap §3): ONE table
+// for every request kind, discriminated by `type` (the roadmap's
+// explicit design: "one table, not five").
+enum SupportTicketType {
+  ENQUIRY
+  COMPLAINT
+  FEEDBACK
+  LOST_BAGGAGE
+  REFUND_REQUEST
+  BOOKING_ASSISTANCE
+  OTHER
+}
+
+enum SupportTicketStatus {
+  OPEN
+  IN_PROGRESS
+  RESOLVED
+  CLOSED
 }
 
 model User {
@@ -29,12 +226,160 @@ model User {
   // guest/passenger records created implicitly by the booking flow —
   // such a record can later be "claimed" by registering with its email.
   passwordHash String?
-  role      String   @default("PASSENGER") // design enum UserRole: PASSENGER | ADMIN
+  role      UserRole @default(PASSENGER)
+
+  // Phase 7 (Module K): CRM tags for staff use — a JSON-encoded array
+  // of short strings (e.g. ["VIP","FREQUENT_FLYER"]). Stored as text
+  // like AuditLog.metadata: tags are display/filter metadata, nothing
+  // queries inside the array, and a tag table would be an unnecessary
+  // table (spec §12 rule 5). Managed via PATCH /api/admin/passengers/:id/crm.
+  crmTags String?
 
   bookings Booking[]
+  employee Employee?
+  notifications Notification[]
+  supportTickets SupportTicket[]
+  crmNotes PassengerNote[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+}
+
+// Phase 2 — employee profile (spec Module I, roadmap §3): HR data for a
+// staff account, linked 1:1 to the User row that carries authentication
+// (email, bcrypt passwordHash, RBAC role). Keeping auth in User and the
+// profile here avoids a second credential store and follows the
+// roadmap's "keeps auth in one place, HR data in another" design.
+model Employee {
+  id         String @id @default(uuid())
+  userId     String @unique
+  employeeId String @unique // public staff identifier, e.g. EMP-7K2QX9
+  department String
+  position   String
+  category   EmployeeCategory // one of EMPLOYEE_CATEGORIES (src/employees.ts) — the nine spec Module I categories
+  status     EmployeeStatus @default(ACTIVE)
+
+  user User @relation(fields: [userId], references: [id])
+
+  crewAssignments CrewAssignment[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([department])
+  @@index([status])
+}
+
+// Phase 3 (airline operations) — airports as data (spec Module H).
+// Promotes the former hard-coded AIRPORTS constant in src/app.ts into a
+// table; `code` is the IATA code and the natural key other models
+// reference. GET /api/airports is served from this table.
+model Airport {
+  id      String @id @default(uuid())
+  code    String @unique // IATA code, validated ^[A-Z]{3}$ in src/operations.ts
+  city    String
+  name    String
+  country String
+
+  routesFrom Route[] @relation("RouteOrigin")
+  routesTo   Route[] @relation("RouteDestination")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// Phase 3 — routes as data (spec Module H). A route is the managed
+// catalogue entry for an airport pair: distance, estimated duration,
+// terminals, and the domestic/international flag (derived from the two
+// airports' countries at write time and stored, so reports can filter
+// on it). Flights keep their origin/destination codes and link here
+// via Flight.routeId when a catalogue entry exists for the pair.
+model Route {
+  id                       String  @id @default(uuid())
+  originCode               String
+  destinationCode          String
+  distanceKm               Float?
+  estimatedDurationMinutes Int
+  departureTerminal        String?
+  arrivalTerminal          String?
+  isInternational          Boolean @default(false)
+
+  origin      Airport @relation("RouteOrigin", fields: [originCode], references: [code])
+  destination Airport @relation("RouteDestination", fields: [destinationCode], references: [code])
+
+  flights Flight[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([originCode, destinationCode])
+  @@index([originCode])
+  @@index([destinationCode])
+}
+
+// Phase 3 — aircraft registry (spec Module G). Operational record-
+// keeping only: this registry does NOT replace certified maintenance
+// systems (spec §13). Status vocabulary is the spec's six values.
+model Aircraft {
+  id           String @id @default(uuid())
+  registration String @unique
+  model        String
+  manufacturer String
+  category     String // e.g. NARROW_BODY | WIDE_BODY | REGIONAL
+  totalSeats   Int
+  cabinConfig  String? // free-text layout summary, e.g. "C16 Y150"
+  status       AircraftStatus @default(AVAILABLE)
+
+  flights     Flight[]
+  maintenance AircraftMaintenanceRecord[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status])
+}
+
+// Phase 3 — maintenance records for an aircraft (spec Module G):
+// scheduled work, inspections and history. A record is "due" when it
+// has no completion timestamp; overdue is derived (dueAt in the past),
+// never stored, so it cannot drift.
+model AircraftMaintenanceRecord {
+  id         String    @id @default(uuid())
+  aircraftId String
+  title      String
+  kind       MaintenanceKind // SCHEDULED | INSPECTION | REPAIR
+  dueAt      DateTime
+  completedAt DateTime?
+  notes      String?
+
+  aircraft Aircraft @relation(fields: [aircraftId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([aircraftId])
+  @@index([dueAt])
+}
+
+// Phase 3 — crew assignment (spec Module I / roadmap §3): an Employee
+// assigned to a Flight in a role on that flight. Qualification and
+// duty-time guardrails are enforced at assignment time in src/app.ts
+// (operational support only — NOT regulatory compliance proof, §13).
+model CrewAssignment {
+  id         String @id @default(uuid())
+  flightId   String
+  employeeId String
+  roleOnFlight CrewRoleOnFlight // CAPTAIN | FIRST_OFFICER | CABIN_CREW | LEAD_CABIN_CREW
+
+  flight   Flight   @relation(fields: [flightId], references: [id])
+  employee Employee @relation(fields: [employeeId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([flightId, employeeId])
+  @@index([flightId])
+  @@index([employeeId])
 }
 
 model Flight {
@@ -45,13 +390,26 @@ model Flight {
   destination    String
   departureAt    DateTime
   arrivalAt      DateTime
-  price          Float // design: Decimal(10,2) on PostgreSQL
+  price          Decimal  @db.Decimal(10, 2)
   currency       String
   totalSeats     Int
   availableSeats Int
-  status         String   @default("SCHEDULED") // design enum FlightStatus
+  status         FlightStatus @default(SCHEDULED)
+  // Phase 3: optional links to the fleet registry and route catalogue.
+  // Both nullable so seeded/legacy flights and the booking flow keep
+  // working unchanged; the API's aircraft display falls back to the
+  // route-derived type string when no aircraft is assigned.
+  aircraftId     String?
+  routeId        String?
+
+  aircraft Aircraft? @relation(fields: [aircraftId], references: [id])
+  route    Route?    @relation(fields: [routeId], references: [id])
 
   bookings Booking[]
+  crewAssignments CrewAssignment[]
+  seatReservations SeatReservation[]
+
+  @@index([aircraftId])
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -64,40 +422,364 @@ model Booking {
   reference   String   @unique // SKY-XXXXXX
   userId      String
   flightId    String
-  seats       Int
-  totalAmount Float // design: Decimal(10,2) on PostgreSQL
+  seats       Int // seated travellers (adults + children); infants travel on a lap and hold no seat
+  totalAmount Decimal  @db.Decimal(10, 2)
   currency    String
-  status      String   @default("PENDING") // design enum BookingStatus: PENDING | CONFIRMED | CANCELLED | CHECKED_IN
+  status      BookingStatus @default(PENDING)
+  // Phase 4: the cabin/fare class the whole booking was made in
+  // (src/reservations.ts FARE_CLASSES). Class inventory is accounted
+  // from Booking rows, so pre-Phase-4 bookings count correctly with no backfill.
+  fareClass   FareClass @default(ECONOMY)
   // Phase 3: online check-in. Seat label (e.g. "14A") assigned at check-in,
   // unique per flight among checked-in bookings; cleared on cancellation.
+  // Phase 4: mirrors the lead traveller's booked seat when seats were
+  // selected at booking time (see BookingPassenger.seat).
   seat        String?
   checkedInAt DateTime?
 
   user     User      @relation(fields: [userId], references: [id])
   flight   Flight    @relation(fields: [flightId], references: [id])
   payments Payment[]
+  refunds  Refund[]
+  passengers BookingPassenger[]
+  seatReservations SeatReservation[]
+  tickets  Ticket[]
+  notifications Notification[]
+  supportTickets SupportTicket[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([userId])
   @@index([flightId])
+  // Phase 9: period-windowed report queries filter bookings by createdAt.
+  @@index([createdAt])
 }
 
-// Modelled for later (README Phase 5) — NOT built in the MVP.
-model Payment {
-  id                String   @id @default(uuid())
-  bookingId         String
-  amount            Float // design: Decimal(10,2) on PostgreSQL
-  currency          String
-  status            String   @default("PENDING") // design enum PaymentStatus: PENDING | PAID | FAILED | REFUNDED
-  provider          String?
-  providerReference String?
+// Phase 4 — the named travellers on a booking (roadmap §3: the key
+// Phase 4 schema change). One row per traveller, including lap infants.
+// The booking's lead passenger (Booking.userId) is the booker/contact
+// and normally also appears here as the first ADULT row; bookings made
+// through the legacy request shape (no travellers list) get a single
+// ADULT row for the lead with the whole booking fare attributed to it,
+// because the legacy shape carries no other traveller names and none
+// may be fabricated. fareAmount is the per-traveller fare snapshot
+// (class fare × the type multiplier in src/reservations.ts); the rows
+// of a booking sum to Booking.totalAmount.
+model BookingPassenger {
+  id         String @id @default(uuid())
+  bookingId  String
+  firstName  String
+  lastName   String
+  type       PassengerType // ADULT | CHILD | INFANT (src/reservations.ts PASSENGER_TYPES)
+  fareClass  FareClass // the booking's fare class, copied for per-passenger ticketing (Phase 5)
+  fareAmount Decimal @db.Decimal(10, 2)
+  seat       String? // seat label chosen at booking or assigned at check-in; null for infants and for travellers who have not picked/assigned a seat yet
 
-  booking Booking @relation(fields: [bookingId], references: [id])
+  booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  seatReservation SeatReservation?
+  ticket Ticket?
+  boardingPass BoardingPass?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([bookingId])
+}
+
+// Phase 5 — the e-ticket for one traveller on one booking (spec
+// Module E, roadmap §3/§5). One ticket per BookingPassenger, issued in
+// the same transaction that confirms the booking, with a unique ticket
+// number. Only the fare snapshot and lifecycle state live here: the
+// ticket's displayed content (passenger, flight, route, times, class,
+// seat) is derived from the booking/flight/passenger rows at read time
+// so a booking modification can never leave a ticket showing a stale
+// flight — the fare snapshot is re-synced by the modification flow.
+// Status: ISSUED | VOID (voided when the booking is cancelled).
+// Validity: a ticket is only valid for travel once its booking is
+// confirmed AND the payment is PAID (spec Module E). Phase 6 makes
+// PAID reachable through a verified provider event (src/payments.ts);
+// until a payment is genuinely verified, tickets honestly report
+// validForTravel=false — see src/tickets.ts ticketJson.
+model Ticket {
+  id                 String   @id @default(uuid())
+  ticketNumber       String   @unique // TKT-XXXXXXXX (src/tickets.ts)
+  bookingId          String
+  bookingPassengerId String   @unique
+  status             TicketStatus @default(ISSUED)
+  fareAmount         Decimal @db.Decimal(10, 2) // snapshot of BookingPassenger.fareAmount at issue/last modification
+  currency           String
+  issuedAt           DateTime @default(now())
+  voidedAt           DateTime?
+
+  booking          Booking          @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  bookingPassenger BookingPassenger @relation(fields: [bookingPassengerId], references: [id], onDelete: Cascade)
+  boardingPass     BoardingPass?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([bookingId])
+  @@index([status])
+}
+
+// Phase 5 — one traveller's boarding pass (spec Module F, roadmap
+// §3/§5: check-in events fold into this record rather than a separate
+// CheckIns table). Created by per-passenger check-in. qrPayload is the
+// signed token encoded in the printed QR code (src/tickets.ts): staff
+// verify the signature AND this row at the boarding-validation
+// endpoint, and boardedAt is set exactly once — a second validation is
+// rejected, which is what prevents duplicate boarding.
+model BoardingPass {
+  id                 String    @id @default(uuid())
+  bookingPassengerId String    @unique
+  ticketId           String    @unique
+  seat               String? // null for lap infants (they share the accompanying adult's seat)
+  gate               String
+  boardingAt         DateTime // departure minus 40 minutes, as on the Phase 3 pass
+  qrPayload          String // signed verification token encoded in the QR code
+  checkedInAt        DateTime  @default(now())
+  boardedAt          DateTime? // set once by the boarding-validation endpoint
+
+  bookingPassenger BookingPassenger @relation(fields: [bookingPassengerId], references: [id], onDelete: Cascade)
+  ticket           Ticket           @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([boardedAt])
+}
+
+// Phase 4 — a seat held on a flight for one traveller (roadmap §3:
+// the transaction-safe way to do booking-time seat selection). The
+// @@unique([flightId, seat]) constraint is the integrity guarantee:
+// two bookings can never hold the same seat on the same flight, even
+// under concurrent requests. Rows are DELETED when the hold is
+// released (cancellation, modification, seat change) — the audit log
+// keeps the history — so a released seat can be reserved again.
+model SeatReservation {
+  id                 String @id @default(uuid())
+  flightId           String
+  seat               String // seat label, e.g. "14A"
+  bookingId          String
+  bookingPassengerId String @unique
+
+  flight           Flight           @relation(fields: [flightId], references: [id], onDelete: Cascade)
+  booking          Booking          @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  bookingPassenger BookingPassenger @relation(fields: [bookingPassengerId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@unique([flightId, seat])
+  @@index([bookingId])
+}
+
+// Phase 2 — administrative audit log (spec §5/§7, roadmap §3).
+// actor is a plain string (a User id, or "admin-key" for the shared-key
+// path), deliberately NOT a foreign key: audit rows must survive account
+// deletion and must also be able to record non-account actors.
+model AuditLog {
+  id        String   @id @default(uuid())
+  actor     String
+  actorRole String?
+  action    String // e.g. "passengers.list", "audit.read"
+  entity    String // e.g. "User", "AuditLog"
+  entityId  String?
+  metadata  String? // JSON-encoded small object
+
+  createdAt DateTime @default(now())
+
+  @@index([actor])
+  @@index([action])
+  @@index([createdAt])
+}
+
+// Payments (Phase 6: real provider layer, src/payments.ts).
+// A booking's current payment is its newest row. `provider` names the
+// PaymentProvider that owns the row ("STUB" or "PAYSTACK");
+// `providerReference` is the provider's transaction reference (null
+// for the stub, which never initializes a real transaction) and is
+// unique so webhook/verify lookups are unambiguous and replay-safe.
+// A payment reaches PAID only through a verified provider event
+// (webhook with a valid signature, or a server-side verify call) —
+// never from a client's claim.
+model Payment {
+  id                String   @id @default(uuid())
+  bookingId         String
+  amount            Decimal  @db.Decimal(10, 2)
+  currency          String
+  status            PaymentStatus @default(PENDING)
+  provider          String?
+  providerReference String?  @unique
+  paidAt            DateTime? // set when a verified provider event moves the payment to PAID; finance period reports key on it
+
+  booking Booking @relation(fields: [bookingId], references: [id])
+  refunds Refund[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([bookingId])
+  @@index([status])
+  // Phase 9: revenue/finance period queries filter PAID payments by paidAt.
+  @@index([status, paidAt])
+}
+
+// Phase 6 — refunds (spec Module J, roadmap §3/§5): a refund is its
+// own record, not a status flip on Payment, because it carries an
+// amount (partial refunds exist), a reason, the requesting and
+// approving actors, the gateway's refund reference and a status
+// history (status + processedAt). Created either by staff request
+// (POST /api/admin/refunds) or automatically when a PAID booking is
+// cancelled (reason "Booking cancelled"). Executed through the same
+// PaymentProvider interface as payments; the stub provider can never
+// hold a PAID payment, so no refund can ever be owed on it.
+model Refund {
+  id                String   @id @default(uuid())
+  paymentId         String
+  bookingId         String
+  amount            Decimal  @db.Decimal(10, 2)
+  currency          String
+  reason            String
+  status            RefundStatus @default(REQUESTED)
+  requestedBy       String // actor id, or "admin-key" / "system:booking-cancelled"
+  approvedBy        String?
+  providerReference String? // the gateway's refund reference, once executed
+  processedAt       DateTime?
+
+  payment Payment @relation(fields: [paymentId], references: [id])
+  booking Booking @relation(fields: [bookingId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([paymentId])
+  @@index([bookingId])
+  @@index([status])
+}
+
+// Phase 6 — operating expenses (spec Module J, roadmap §3: "keep it
+// simple"). Finance records outflows here so the finance summary can
+// report a net position from real data. createdBy is the actor string
+// (same convention as AuditLog.actor).
+model Expense {
+  id        String   @id @default(uuid())
+  date      DateTime
+  category  String // e.g. FUEL, MAINTENANCE, STAFF, MARKETING, OTHER
+  amount    Decimal  @db.Decimal(10, 2)
+  currency  String   @default("NGN")
+  note      String?
+  createdBy String
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([date])
+  @@index([category])
+}
+
+// Phase 7 — the notification delivery log + in-app inbox (spec
+// Module L, roadmap §3: "Delivery log: channel, recipient,
+// template/event, status, provider reference"). ONE row per channel
+// attempt: an event to a passenger normally creates an IN_APP row
+// (the inbox entry; status SENT means it is stored and visible) and
+// an EMAIL row whose status tells the truth about the email attempt
+// (SENT / FAILED / NOT_CONFIGURED — see NotificationStatus). The
+// rendered subject/body are stored on the row, so the log is the
+// record of exactly what was (or was not) delivered. Relations use
+// onDelete: SetNull — a delivery log must survive the deletion of
+// the account or booking it refers to.
+model Notification {
+  id              String @id @default(uuid())
+  userId          String? // recipient account (passenger/guest record); null only for email-only recipients
+  recipientEmail  String // address the email channel targeted (snapshot at send time)
+  channel         NotificationChannel
+  event           NotificationEvent
+  subject         String
+  body            String
+  status          NotificationStatus @default(QUEUED)
+  provider        String? // email provider that handled the attempt ("NONE" | "HTTP"); null on IN_APP rows
+  providerReference String? // the provider's message id, when it returns one
+  failureReason   String? // why an attempt is FAILED / NOT_CONFIGURED, in plain words
+  bookingId       String?
+  flightId        String?
+  supportTicketId String?
+  readAt          DateTime? // IN_APP rows: when the recipient opened it
+  sentAt          DateTime? // when delivery actually happened (SENT rows only)
+
+  user          User?          @relation(fields: [userId], references: [id], onDelete: SetNull)
+  booking       Booking?       @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+  supportTicket SupportTicket? @relation(fields: [supportTicketId], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId, createdAt])
+  @@index([bookingId])
+  @@index([event])
+  @@index([status])
+  @@index([supportTicketId])
+}
+
+// Phase 7 — support tickets (spec Module K, roadmap §3). A passenger
+// opens a ticket of one SupportTicketType, optionally linked to one
+// of their bookings; the conversation lives in SupportMessage rows.
+// Status workflow: OPEN → IN_PROGRESS (first staff reply) →
+// RESOLVED → CLOSED; a passenger reply on a RESOLVED/CLOSED ticket
+// reopens it (status back to OPEN) so a conversation is never a
+// dead end.
+model SupportTicket {
+  id        String @id @default(uuid())
+  reference String @unique // SUP-XXXXXX (src/support.ts)
+  userId    String
+  bookingId String?
+  type      SupportTicketType
+  subject   String
+  status    SupportTicketStatus @default(OPEN)
+
+  user    User     @relation(fields: [userId], references: [id])
+  booking Booking? @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+  messages SupportMessage[]
+  notifications Notification[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+  @@index([status])
+  @@index([bookingId])
+}
+
+// Phase 7 — one message in a support conversation (Module K's
+// communication log). authorId is the User id of the writer
+// (passenger or staff); authorRole snapshots their role so the log
+// stays readable if the account's role later changes.
+model SupportMessage {
+  id         String @id @default(uuid())
+  ticketId   String
+  authorId   String
+  authorRole String?
+  body       String
+
+  ticket SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@index([ticketId, createdAt])
+}
+
+// Phase 7 — internal CRM notes on a passenger (spec Module K/D:
+// staff-only working notes; never exposed to the passenger). author
+// is the actor string, same convention as AuditLog.actor.
+model PassengerNote {
+  id          String @id @default(uuid())
+  passengerId String
+  author      String
+  body        String
+
+  passenger User @relation(fields: [passengerId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@index([passengerId, createdAt])
 }
