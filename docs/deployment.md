@@ -21,7 +21,7 @@ any host that runs Node 20+ and can reach a PostgreSQL database works.
 | Backend | Express + TypeScript, compiled with `tsc` (`backend/dist`) | Node 20+, `DATABASE_URL`, secrets (below) |
 | Frontend | Next.js 15 production build | `NEXT_PUBLIC_API_URL` pointing at the backend's public URL |
 | Database | PostgreSQL 14+ with Prisma migrations in `backend/prisma/migrations` | Automated backups (host feature or `backend/scripts/backup.sh` on a schedule) |
-| Payments | Paystack (adapter activates only when `PAYSTACK_SECRET_KEY` is set) | Webhook URL registered in the Paystack dashboard |
+| Payments | Flutterwave (adapter activates only when `FLUTTERWAVE_SECRET_KEY` is set; Paystack adapter dormant) | Webhook URL + secret hash registered in the Flutterwave dashboard |
 | Email | HTTP provider adapter (activates only when `EMAIL_PROVIDER=http` + API settings) | Provider account (decision open, roadmap §6.3) |
 
 ## 2. Backend (Render web service)
@@ -40,7 +40,9 @@ any host that runs Node 20+ and can reach a PostgreSQL database works.
      these are unset or still the documented development defaults.
    - `CORS_ORIGIN` — the frontend's public origin (comma-separated
      if several). Without it CORS stays permissive (demo behaviour).
-   - `PAYSTACK_SECRET_KEY` — test key first (see checklist).
+   - `FLUTTERWAVE_SECRET_KEY` + `FLUTTERWAVE_WEBHOOK_SECRET` —
+     test keys first (see checklist). `FLUTTERWAVE_REDIRECT_URL`
+     points at the frontend booking-manage page.
 5. Health check path: `/health`.
 6. First boot seeds nothing. To load the reference network (airports,
    routes, aircraft, sample schedule) run the seed once against the
@@ -57,12 +59,19 @@ any host that runs Node 20+ and can reach a PostgreSQL database works.
    (no trailing slash). It is baked into the build — changing it
    requires a rebuild.
 
-## 4. Paystack wiring (after the sandbox sign-off)
+## 4. Flutterwave wiring (after the sandbox sign-off)
 
-1. In the Paystack dashboard, set the webhook URL to
-   `https://<your-backend-host>/api/payments/webhook/paystack`.
-2. Set `PAYSTACK_SECRET_KEY` on the backend to the **live** key and
-   redeploy.
+Flutterwave is Skyline's active payment provider per Samuel's
+decision of 2026-12-04 (the Paystack adapter remains in the
+codebase, dormant — select it with `PAYMENT_PROVIDER`).
+
+1. In the Flutterwave dashboard, set the webhook URL to
+   `https://skyline-air-backend.onrender.com/api/payments/webhook/flutterwave`
+   and set a webhook secret hash; put the same value in the
+   backend's `FLUTTERWAVE_WEBHOOK_SECRET` (webhooks are
+   authenticated by comparing the `verif-hash` header to it).
+2. Set `FLUTTERWAVE_SECRET_KEY` on the backend to the **live** key
+   and redeploy.
 3. Smoke-test with a small real transaction, then verify in the
    admin Finance view that the payment shows as PAID and the ticket
    as valid for travel. (The go-live sequence, including the sandbox

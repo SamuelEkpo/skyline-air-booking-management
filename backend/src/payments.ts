@@ -8,19 +8,30 @@
 //     default: it records payment intent and collects NOTHING. It can
 //     never report a payment as PAID, so with no gateway configured
 //     the system behaves exactly as it honestly did before Phase 6.
-//   - PaystackProvider ("PAYSTACK") — Samuel's chosen gateway
-//     (2026-12-04). Implements initialize / verify / refund against
-//     Paystack's documented API and verifies webhook signatures
-//     (HMAC-SHA512 of the raw body with the secret key). Driven
-//     entirely by env: PAYSTACK_SECRET_KEY (+ optional
+//   - PaystackProvider ("PAYSTACK") — implements initialize /
+//     verify / refund against Paystack's documented API and verifies
+//     webhook signatures (HMAC-SHA512 of the raw body with the secret
+//     key). Driven entirely by env: PAYSTACK_SECRET_KEY (+ optional
 //     PAYSTACK_API_BASE_URL override, used by tests to point at a
 //     local stub server — no test ever calls the live API).
+//     DORMANT since 2026-12-04 but kept fully functional: select
+//     it with PAYMENT_PROVIDER=PAYSTACK or by setting only its key.
+//   - FlutterwaveProvider ("FLUTTERWAVE") — Skyline's ACTIVE
+//     gateway per Samuel's latest decision of 2026-12-04.
+//     Implements initialize / verify / refund against Flutterwave's
+//     documented v3 API and authenticates webhooks via the
+//     "verif-hash" header (see the class comment). Amounts cross
+//     the API in MAJOR units (Flutterwave charges decimal amounts).
+//     Driven entirely by env: FLUTTERWAVE_SECRET_KEY (+
+//     FLUTTERWAVE_WEBHOOK_SECRET, FLUTTERWAVE_REDIRECT_URL, and
+//     the FLUTTERWAVE_API_BASE_URL test override).
 //
-// Provider selection is env-driven and read lazily per call: when
-// PAYSTACK_SECRET_KEY is set, new payments are created under Paystack;
-// otherwise the stub. A payment is always verified/refunded through
-// the provider named on its own row, so flipping the env later cannot
-// strand in-flight transactions.
+// Provider selection is env-driven and read lazily per call:
+// PAYMENT_PROVIDER (FLUTTERWAVE | PAYSTACK | STUB) wins when
+// set; otherwise Flutterwave when FLUTTERWAVE_SECRET_KEY is set,
+// else Paystack when PAYSTACK_SECRET_KEY is set, else the stub. A payment is always
+// verified/refunded through the provider named on its own row, so
+// flipping the env later cannot strand in-flight transactions.
 //
 // HONESTY RULE (spec §12): a payment reaches PAID only via
 // applyVerifiedPayment below, which is fed exclusively by (a) a
@@ -28,7 +39,7 @@
 // to the provider. A client's claim ("the customer says they paid")
 // is never an input. Amounts and currency reported by the provider
 // must match the payment record, or nothing is applied.
-import { createHmac, timingSafeEqual } from "crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "crypto";
 import { prisma } from "./prisma";
 import { recordAudit } from "./audit";
 import { roundMoney } from "./reservations";
@@ -231,33 +242,230 @@ export class PaystackProvider implements PaymentProvider {
 }
 
 // ---------------------------------------------------------------------------
+// FLUTTERWAVE — https://developer.flutterwave.com/docs (v3 API).
+// Skyline's active gateway per Samuel's decision of 2026-12-04.
+//
+// Amounts cross the API in MAJOR units: Flutterwave charges decimal
+// amounts (e.g. 46500.00 NGN), so — unlike Paystack — there
+// is NO minor-unit conversion anywhere in this provider.
+//
+// initialize creates a hosted checkout (POST /payments) and returns
+// data.link, which lands in the same "authorization URL" slot the
+// other providers use, so the pay endpoint and the frontend redirect
+// work unchanged. The transaction reference (tx_ref) must be unique
+// per charge attempt at Flutterwave, so each initialize appends a
+// random suffix to the payment's stable reference; the full tx_ref
+// is what gets stored as the payment's providerReference and what
+// verify/webhooks reconcile by.
+//
+// verify reads the transaction back by reference
+// (GET /transactions/verify_by_reference?tx_ref=...). Only
+// data.status "successful" is PAID, and — per Flutterwave's own
+// verification guidance — the amount/currency are handed to the
+// shared honesty funnel for comparison, and a charge whose
+// charged_amount came in below the amount set is treated as not
+// paid (underpayment is never honoured).
+//
+// refund: Flutterwave refunds are created per transaction ID
+// (POST /transactions/{id}/refund), so the stored tx_ref is first
+// resolved to the transaction id via verify_by_reference. Refunds
+// settle asynchronously at Flutterwave; a "completed" response is
+// final, anything else in flight reports PENDING.
+//
+// Webhooks: Flutterwave's documented scheme is NOT an HMAC of the
+// body. The dashboard is configured with a secret hash, and every
+// webhook arrives with a "verif-hash" header whose value must equal
+// that secret hash (FLUTTERWAVE_WEBHOOK_SECRET). Verification is
+// therefore a constant-time equality check of the header against
+// the configured value — the raw body plays no part in it.
+// ---------------------------------------------------------------------------
+
+export interface FlutterwaveOptions {
+  secretKey?: string;
+  webhookSecret?: string;
+  redirectUrl?: string;
+  baseUrl?: string;
+  fetchFn?: FetchFn;
+}
+
+export class FlutterwaveProvider implements PaymentProvider {
+  readonly name = "FLUTTERWAVE";
+  private readonly fetchFn: FetchFn;
+
+  constructor(private readonly opts: FlutterwaveOptions = {}) {
+    this.fetchFn = opts.fetchFn ?? fetch;
+  }
+
+  private secretKey(): string {
+    return this.opts.secretKey ?? process.env.FLUTTERWAVE_SECRET_KEY ?? "";
+  }
+
+  private webhookHash(): string {
+    return this.opts.webhookSecret ?? process.env.FLUTTERWAVE_WEBHOOK_SECRET ?? "";
+  }
+
+  private redirectUrl(): string {
+    return this.opts.redirectUrl ?? process.env.FLUTTERWAVE_REDIRECT_URL ?? "";
+  }
+
+  private baseUrl(): string {
+    return (this.opts.baseUrl ?? process.env.FLUTTERWAVE_API_BASE_URL ?? "https://api.flutterwave.com/v3").replace(/\/$/, "");
+  }
+
+  isConfigured(): boolean {
+    return this.secretKey().length > 0;
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private async call(path: string, init: { method: string; body?: unknown }): Promise<any> {
+    if (!this.isConfigured()) throw new ProviderNotConfiguredError(this.name);
+    const res = await this.fetchFn(`${this.baseUrl()}${path}`, {
+      method: init.method,
+      headers: {
+        Authorization: `Bearer ${this.secretKey()}`,
+        "Content-Type": "application/json",
+      },
+      ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const json: any = await res.json().catch(() => null);
+    if (!res.ok || !json || json.status !== "success") {
+      throw new Error(`Flutterwave ${init.method} ${path} failed (${res.status}): ${json?.message ?? "no response body"}`);
+    }
+    return json.data;
+  }
+
+  async initialize(input: InitializeInput): Promise<InitializeResult> {
+    // Flutterwave rejects a re-used tx_ref, so every charge attempt
+    // gets its own suffix on the payment's stable reference.
+    const txRef = `${input.reference}_${randomBytes(4).toString("hex")}`;
+    const redirectUrl = this.redirectUrl();
+    const data = await this.call("/payments", {
+      method: "POST",
+      body: {
+        tx_ref: txRef,
+        amount: roundMoney(input.amount), // major units — no conversion
+        currency: input.currency,
+        ...(redirectUrl ? { redirect_url: redirectUrl } : {}),
+        customer: { email: input.email },
+        customizations: {
+          title: "Skyline Air",
+          description: `Skyline Air flight booking ${input.bookingReference}`,
+        },
+        meta: { paymentId: input.paymentId, bookingReference: input.bookingReference },
+      },
+    });
+    return {
+      providerReference: txRef,
+      authorizationUrl: typeof data?.link === "string" ? data.link : null,
+    };
+  }
+
+  // The transaction object for a tx_ref (verify_by_reference returns
+  // a single transaction object; tolerate a list defensively by
+  // taking its last entry).
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private async fetchTransaction(providerReference: string): Promise<any> {
+    const data = await this.call(`/transactions/verify_by_reference?tx_ref=${encodeURIComponent(providerReference)}`, { method: "GET" });
+    return Array.isArray(data) ? data[data.length - 1] : data;
+  }
+
+  async verify(providerReference: string): Promise<VerifyResult> {
+    const tx = await this.fetchTransaction(providerReference);
+    const status = String(tx?.status ?? "");
+    let outcome: VerifyOutcome = status === "successful" ? "PAID" : status === "failed" ? "FAILED" : "PENDING";
+    const amount = roundMoney(Number(tx?.amount ?? 0)); // already major units
+    if (outcome === "PAID" && tx?.charged_amount !== undefined && tx?.charged_amount !== null) {
+      // Flutterwave's guidance: never give value for a charge that
+      // settled below the amount set on the transaction.
+      if (roundMoney(Number(tx.charged_amount)) < amount) outcome = "PENDING";
+    }
+    return {
+      outcome,
+      amount,
+      currency: String(tx?.currency ?? ""),
+    };
+  }
+
+  async refund(input: RefundInput): Promise<RefundResult> {
+    const tx = await this.fetchTransaction(input.providerReference);
+    const transactionId = tx?.id;
+    if (transactionId === undefined || transactionId === null) {
+      throw new Error(`Flutterwave refund failed: no transaction found for reference ${input.providerReference}.`);
+    }
+    const data = await this.call(`/transactions/${encodeURIComponent(String(transactionId))}/refund`, {
+      method: "POST",
+      body: { amount: roundMoney(input.amount), comments: `Skyline Air refund (${input.providerReference})` },
+    });
+    const status = String(data?.status ?? "");
+    const outcome: RefundOutcome = status === "completed" ? "PROCESSED" : status === "failed" ? "FAILED" : "PENDING";
+    return {
+      outcome,
+      providerReference: data?.id !== undefined && data?.id !== null ? String(data.id) : null,
+      message: `Flutterwave refund status: ${status || "unknown"}.`,
+    };
+  }
+
+  verifyWebhookSignature(_rawBody: Buffer, signature: string | undefined): boolean {
+    // Flutterwave's verif-hash scheme: the header value must equal
+    // the webhook secret hash configured in the dashboard. There is
+    // no body HMAC to check under this scheme (documented behaviour,
+    // not an omission) — hence the unused rawBody parameter, kept
+    // for interface parity with the other providers.
+    const expectedHash = this.webhookHash();
+    if (!expectedHash || !signature) return false;
+    const a = Buffer.from(expectedHash);
+    const b = Buffer.from(signature);
+    return a.length === b.length && timingSafeEqual(a, b);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Selection + shared state transitions
 // ---------------------------------------------------------------------------
 
 const stub = new StubProvider();
 const paystack = new PaystackProvider();
+const flutterwave = new FlutterwaveProvider();
 
 export function paystackConfigured(): boolean {
   return paystack.isConfigured();
 }
 
-// The provider new payments are created under: Paystack when its key
-// is configured, otherwise the honest stub. Read per call so tests and
-// deployments can flip the env without a code change.
+export function flutterwaveConfigured(): boolean {
+  return flutterwave.isConfigured();
+}
+
+// The provider new payments are created under. PAYMENT_PROVIDER
+// (FLUTTERWAVE | PAYSTACK | STUB) is an explicit override;
+// otherwise Flutterwave when FLUTTERWAVE_SECRET_KEY is set (Skyline's
+// active provider per Samuel's 2026-12-04 decision), else Paystack
+// when its key is set, otherwise the honest stub. Read per call so
+// tests and deployments can flip the env without a code change.
 export function activeProvider(): PaymentProvider {
-  return paystack.isConfigured() ? paystack : stub;
+  const override = (process.env.PAYMENT_PROVIDER ?? "").trim().toUpperCase();
+  if (override === "FLUTTERWAVE") return flutterwave;
+  if (override === "PAYSTACK") return paystack;
+  if (override === "STUB") return stub;
+  if (flutterwave.isConfigured()) return flutterwave;
+  if (paystack.isConfigured()) return paystack;
+  return stub;
 }
 
 // The provider that owns an existing payment row (by its stored
 // provider name). Unknown/absent names fall back to the stub.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function providerForPayment(payment: { provider?: string | null }): PaymentProvider {
-  return payment.provider === "PAYSTACK" ? paystack : stub;
+  if (payment.provider === "FLUTTERWAVE") return flutterwave;
+  if (payment.provider === "PAYSTACK") return paystack;
+  return stub;
 }
 
 // The reference we assign a Paystack transaction: unique per payment
 // and stable across initialize retries (Paystack rejects re-using a
 // reference for a different transaction, which is what we want).
+// For Flutterwave it is the base of the tx_ref (each initialize
+// appends a unique suffix — see FlutterwaveProvider.initialize).
 export function providerReferenceFor(paymentId: string): string {
   return `skyline_${paymentId}`;
 }

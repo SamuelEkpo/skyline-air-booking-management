@@ -328,7 +328,7 @@ export const ROUTES: RouteDoc[] = [
   },
   {
     method: "post", path: "/api/bookings/{reference}/pay", tag: "Payments",
-    summary: "Start or resume payment for a booking (Phase 6). With Paystack configured, initializes the hosted checkout and returns authorizationUrl; the payment becomes PAID only via the verified webhook or /pay/verify — never on return from checkout. With no gateway configured (the default STUB provider) it honestly reports that nothing is being collected and the payment stays PENDING. A FAILED payment is retried as a new payment row.",
+    summary: "Start or resume payment for a booking (Phase 6). With a gateway configured (Flutterwave is Skyline's active provider since 2026-12-04, selected by FLUTTERWAVE_SECRET_KEY; Paystack dormant, selected by PAYMENT_PROVIDER or their keys alone), initializes the hosted checkout and returns authorizationUrl; the payment becomes PAID only via the verified webhook or /pay/verify — never on return from checkout. With no gateway configured (the default STUB provider) it honestly reports that nothing is being collected and the payment stays PENDING. A FAILED payment is retried as a new payment row.",
     security: [{ bearerAuth: [] }, {}],
     parameters: [{ name: "reference", in: "path", required: true, schema: { type: "string" } }],
     responses: {
@@ -360,12 +360,22 @@ export const ROUTES: RouteDoc[] = [
   },
   {
     method: "post", path: "/api/payments/webhook/paystack", tag: "Payments",
-    summary: "Paystack webhook receiver (Phase 6). The x-paystack-signature header (HMAC-SHA512 of the raw body with the server's Paystack secret) is verified before anything is read; charge.success applies the verified payment (idempotent — replays are no-ops), refund.processed / refund.failed settle in-flight refunds. Authentic events always get 200, including deliberately-unapplied ones.",
+    summary: "Paystack webhook receiver (Phase 6; dormant since 2026-12-04 — Flutterwave is the active provider, the route stays live for payments created under Paystack). The x-paystack-signature header (HMAC-SHA512 of the raw body with the server's Paystack secret) is verified before anything is read; charge.success applies the verified payment (idempotent — replays are no-ops), refund.processed / refund.failed settle in-flight refunds. Authentic events always get 200, including deliberately-unapplied ones.",
     requestBody: { required: true, content: { "application/json": { schema: { type: "object" } } } },
     responses: {
       "200": json({ type: "object", properties: { received: { type: "boolean" }, applied: { type: "boolean" } } }),
       "400": errorResponse("Body was not valid JSON"),
       "401": errorResponse("Webhook signature did not verify"),
+    },
+  },
+  {
+    method: "post", path: "/api/payments/webhook/flutterwave", tag: "Payments",
+    summary: "Flutterwave webhook receiver (Skyline's active provider, Samuel 2026-12-04). The verif-hash header is compared in constant time against the server's FLUTTERWAVE_WEBHOOK_SECRET before anything is read (Flutterwave's documented scheme — the body is not HMAC-signed); charge.completed with data.status 'successful' applies the verified payment through the same idempotent funnel as every provider (replays are no-ops, amount/currency mismatch applies nothing), and a 'failed' charge closes a pending payment as FAILED. Authentic events always get 200, including deliberately-unapplied ones.",
+    requestBody: { required: true, content: { "application/json": { schema: { type: "object" } } } },
+    responses: {
+      "200": json({ type: "object", properties: { received: { type: "boolean" }, applied: { type: "boolean" } } }),
+      "400": errorResponse("Body was not valid JSON"),
+      "401": errorResponse("Webhook verif-hash did not verify"),
     },
   },
   {

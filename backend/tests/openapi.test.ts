@@ -29,6 +29,7 @@ const EXPECTED_PATHS: Record<string, string[]> = {
   "/api/bookings/{reference}/pay/verify": ["post"],
   "/api/bookings/{reference}/payment": ["get"],
   "/api/payments/webhook/paystack": ["post"],
+  "/api/payments/webhook/flutterwave": ["post"],
   "/api/bookings/{reference}/passengers/{passengerId}/check-in": ["post"],
   "/api/bookings/{reference}/passengers/{passengerId}/boarding-pass": ["get"],
   "/api/tickets/{ticketNumber}": ["get"],

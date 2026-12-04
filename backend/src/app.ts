@@ -760,10 +760,11 @@ app.post("/api/bookings", bookingLimiter, optionalAuth, async (req: Request, res
     }
     await createTicketsForPassengers(tx, created, createdPassengers);
     // Payment record (Phase 6, src/payments.ts): created under the
-    // ACTIVE provider — Paystack when PAYSTACK_SECRET_KEY is
-    // configured, otherwise the STUB, which records intent only and
-    // collects nothing. The row starts PENDING; it can only reach
-    // PAID through a verified provider event (see /pay + webhook).
+    // ACTIVE provider — Flutterwave when FLUTTERWAVE_SECRET_KEY is
+    // configured (Skyline's active provider, Samuel 2026-12-04),
+    // otherwise the STUB, which records intent only and collects
+    // nothing. The row starts PENDING; it can only reach PAID
+    // through a verified provider event (see /pay + webhooks).
     await tx.payment.create({
       data: {
         bookingId: created.id,
@@ -1477,7 +1478,9 @@ app.get("/api/tickets/:ticketNumber/pdf", async (req: Request, res: Response) =>
 //
 // Flow: a booking is created with a PENDING payment under the active
 // provider (src/payments.ts). POST /pay initializes the gateway
-// checkout (Paystack hosted page) and returns its URL; the payment
+// checkout (the provider's hosted page — Flutterwave, Skyline's
+// active provider since 2026-12-04; Paystack dormant) and returns
+// its URL; the payment
 // becomes PAID only through the signature-verified webhook or the
 // server-side /pay/verify call — applyVerifiedPayment is the single
 // funnel, and tickets derive validForTravel from the payment state,
@@ -1565,7 +1568,7 @@ app.post("/api/bookings/:reference/pay", optionalAuth, async (req: Request, res:
     return res.json(
       paymentStateJson(booking, payment, {
         authorizationUrl: null,
-        note: "Payments are not being collected: no payment gateway is configured, so this payment stays pending and no money is taken. Configure PAYSTACK_SECRET_KEY to enable Paystack checkout.",
+        note: "Payments are not being collected: no payment gateway is configured, so this payment stays pending and no money is taken. Configure FLUTTERWAVE_SECRET_KEY to enable Flutterwave checkout (Skyline's active provider).",
       }),
     );
   }
@@ -1751,6 +1754,68 @@ app.post("/api/payments/webhook/paystack", async (req: Request, res: Response) =
       metadata: { paymentId: refund.paymentId },
     });
     return res.json({ received: true, applied: true });
+  }
+
+  return res.json({ received: true, ignored: true });
+});
+
+// Flutterwave webhook (Skyline's active provider, Samuel 2026-12-04).
+// Flutterwave authenticates webhooks with the "verif-hash" header:
+// its value must equal the secret hash configured in the Flutterwave
+// dashboard (FLUTTERWAVE_WEBHOOK_SECRET). Flutterwave does not HMAC
+// the body under this scheme, so the header comparison IS the
+// verification (see FlutterwaveProvider.verifyWebhookSignature).
+// charge.completed events carry the charge in data: status
+// "successful" completes the payment through the same idempotent
+// applyVerifiedPayment funnel, keyed by the tx_ref stored as the
+// payment's providerReference; a "failed" charge closes a
+// still-PENDING payment as FAILED so the customer can retry.
+// Everything else is acknowledged. Flutterwave refund webhook
+// events are NOT handled here: their payload shape could not be
+// confirmed against Flutterwave's documentation when this was
+// written, so refunds settle through the provider refund call
+// itself rather than a guessed webhook contract.
+app.post("/api/payments/webhook/flutterwave", async (req: Request, res: Response) => {
+  const provider = providerForPayment({ provider: "FLUTTERWAVE" });
+  const rawBody: Buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.from("");
+  const verifHash = req.header("verif-hash");
+  if (!provider.verifyWebhookSignature(rawBody, verifHash)) {
+    return error(res, 401, "INVALID_WEBHOOK_SIGNATURE", "The webhook verif-hash did not verify.");
+  }
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let event: any;
+  try {
+    event = JSON.parse(rawBody.toString("utf8"));
+  } catch {
+    return error(res, 400, "INVALID_WEBHOOK_BODY", "The webhook body was not valid JSON.");
+  }
+  const data = event?.data ?? {};
+
+  if (event?.event === "charge.completed") {
+    const txRef = typeof data.tx_ref === "string" ? data.tx_ref : null;
+    const payment = txRef ? await prisma.payment.findUnique({ where: { providerReference: txRef } }) : null;
+    if (!payment) {
+      await recordAudit({
+        actor: "system:payment-webhook",
+        action: "payments.webhook_unmatched",
+        entity: "Payment",
+        metadata: { reference: txRef, event: event.event, provider: "FLUTTERWAVE" },
+      });
+      return res.json({ received: true, applied: false, reason: "unknown tx_ref" });
+    }
+    if (data.status === "successful") {
+      const result = await applyVerifiedPayment(
+        payment,
+        { outcome: "PAID", amount: roundMoney(Number(data.amount ?? 0)), currency: String(data.currency ?? "") },
+        "webhook",
+      );
+      return res.json({ received: true, applied: result.applied, duplicate: result.duplicate ?? false, mismatch: result.mismatch ?? false });
+    }
+    if (data.status === "failed") {
+      const failed = await applyVerifiedPayment(payment, { outcome: "FAILED", amount: 0, currency: "" }, "webhook");
+      return res.json({ received: true, applied: failed.applied, duplicate: failed.duplicate ?? false });
+    }
+    return res.json({ received: true, ignored: true });
   }
 
   return res.json({ received: true, ignored: true });
