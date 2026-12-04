@@ -76,6 +76,25 @@ const EXPECTED_PATHS: Record<string, string[]> = {
   "/api/admin/passengers/{id}/profile": ["get"],
   "/api/admin/passengers/{id}/notes": ["get", "post"],
   "/api/admin/passengers/{id}/crm": ["patch"],
+  // Phase 8 — reports & analytics (Module M) + PDF/Excel exports.
+  "/api/admin/reports/revenue": ["get"],
+  "/api/admin/reports/revenue/export": ["get"],
+  "/api/admin/reports/bookings": ["get"],
+  "/api/admin/reports/bookings/export": ["get"],
+  "/api/admin/reports/passengers": ["get"],
+  "/api/admin/reports/passengers/export": ["get"],
+  "/api/admin/reports/flights": ["get"],
+  "/api/admin/reports/flights/export": ["get"],
+  "/api/admin/reports/routes": ["get"],
+  "/api/admin/reports/routes/export": ["get"],
+  "/api/admin/reports/aircraft-utilization": ["get"],
+  "/api/admin/reports/aircraft-utilization/export": ["get"],
+  "/api/admin/reports/employees": ["get"],
+  "/api/admin/reports/employees/export": ["get"],
+  "/api/admin/reports/refunds": ["get"],
+  "/api/admin/reports/refunds/export": ["get"],
+  "/api/admin/reports/transactions": ["get"],
+  "/api/admin/reports/transactions/export": ["get"],
 };
 
 describe("GET /openapi.json", () => {

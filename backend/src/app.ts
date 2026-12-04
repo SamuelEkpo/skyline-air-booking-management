@@ -90,6 +90,14 @@ import {
   validateCrmTags,
 } from "./support";
 import {
+  REPORT_NAMES,
+  REPORT_BUILDERS,
+  ReportValidationError,
+  parseReportPeriod,
+  type ReportName,
+} from "./reports";
+import { renderReportPdf, renderReportXlsx } from "./reportExport";
+import {
   FLIGHT_STATUSES,
   isFlightStatus,
   canTransitionFlight,
@@ -2124,6 +2132,60 @@ app.post("/api/admin/finance/expenses", requireAdminOrPermission("finance:read")
   });
   return res.status(201).json({ expense: expenseJson(expense) });
 });
+
+// --- Reports & analytics (Phase 8, Module M) ---------------------------------
+// One JSON endpoint per report family in src/reports.ts (permission
+// reports:read), each computed from the live rows at request time, and
+// a PDF/XLSX export per report (permission reports:export) rendered
+// from the SAME report object by src/reportExport.ts, so an export can
+// never disagree with the JSON. Routes are registered per report name
+// (not as a :param route) so the OpenAPI inventory stays concrete.
+for (const reportName of REPORT_NAMES) {
+  app.get(`/api/admin/reports/${reportName}`, requireAdminOrPermission("reports:read"), async (req: Request, res: Response) => {
+    const period = parseReportPeriod(req.query as Record<string, unknown>);
+    if (!period) return error(res, 400, "VALIDATION_ERROR", "from/to must be valid dates (YYYY-MM-DD).");
+    try {
+      const data = await REPORT_BUILDERS[reportName](req.query as Record<string, unknown>, period);
+      const { actor, actorRole } = auditActor(req);
+      await recordAudit({ actor, actorRole, action: "reports.read", entity: "Report", entityId: reportName, metadata: {} });
+      return res.json(data);
+    } catch (err) {
+      if (err instanceof ReportValidationError) return error(res, 400, "VALIDATION_ERROR", err.message);
+      throw err;
+    }
+  });
+
+  app.get(`/api/admin/reports/${reportName}/export`, requireAdminOrPermission("reports:export"), async (req: Request, res: Response) => {
+    const format = typeof req.query.format === "string" ? req.query.format.toLowerCase() : "pdf";
+    if (format !== "pdf" && format !== "xlsx") {
+      return error(res, 400, "VALIDATION_ERROR", "format must be pdf or xlsx.");
+    }
+    const period = parseReportPeriod(req.query as Record<string, unknown>);
+    if (!period) return error(res, 400, "VALIDATION_ERROR", "from/to must be valid dates (YYYY-MM-DD).");
+    try {
+      const data = await REPORT_BUILDERS[reportName](req.query as Record<string, unknown>, period);
+      const { actor, actorRole } = auditActor(req);
+      await recordAudit({
+        actor, actorRole, action: "reports.export", entity: "Report", entityId: reportName,
+        metadata: { format },
+      });
+      const filename = `skyline-${reportName}-report.${format}`;
+      if (format === "pdf") {
+        const buffer = await renderReportPdf(reportName as ReportName, data);
+        res.setHeader("Content-Type", "application/pdf");
+        res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+        return res.send(buffer);
+      }
+      const buffer = renderReportXlsx(reportName as ReportName, data);
+      res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+      res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+      return res.send(buffer);
+    } catch (err) {
+      if (err instanceof ReportValidationError) return error(res, 400, "VALIDATION_ERROR", err.message);
+      throw err;
+    }
+  });
+}
 
 // Staff boarding validation (Module F): a gate agent scans the QR
 // (its signed payload) or keys in ticket number + booking reference.

@@ -660,3 +660,120 @@ metadata; a tag table would be an unnecessary table, spec §12.5).
    dispatch (the endpoint + engine function are the workload it
    would run).
 3. SMS/WhatsApp providers (channel abstraction is in place).
+
+## Phase 8 — Analytics: report endpoints, charts, PDF/Excel export (Module M)
+
+Built 2026-12-04 on branch `phase8-analytics` (from
+`phase7-notifications-crm`). No schema change and no migration: Module
+M is read-only aggregation over the rows Phases 2–7 already write.
+No new environment variables.
+
+### 1. Report endpoints (`backend/src/reports.ts`)
+
+Nine report families, one route each under `/api/admin/reports/…`,
+all behind `reports:read` (admin key, or a staff JWT whose role holds
+it: Super Administrator, Administrator, Operations Manager, Finance
+Manager) and all audit-logged (`reports.read`):
+
+- `revenue` — collected money over time: payments that reached PAID
+  (status PAID or REFUNDED) keyed on `paidAt`, minus PROCESSED refunds
+  keyed on `processedAt`, bucketed by day or month per currency. The
+  same collected-revenue definition as the Phase 6 finance summary.
+- `bookings` — counts by status / fare class / traveller type, seats
+  sold, daily series, cancellation rate, and **booked value** (summed
+  `totalAmount` of non-cancelled bookings), labelled everywhere as
+  booked, NOT collected.
+- `passengers` — the PASSENGER-role register split into claimed
+  accounts vs guest records, new registrations with a daily series,
+  traveller mix, top passengers by bookings in the period.
+- `flights` — flights departing in the period by status and airline,
+  capacity, seats sold (`totalSeats − availableSeats`), occupancy,
+  daily series.
+- `routes` — per origin→destination: flights, non-cancelled bookings,
+  seats sold, capacity, occupancy, catalogue distance/duration, and
+  collected revenue per currency (payments on those flights'
+  bookings).
+- `aircraft-utilization` — per aircraft: assigned flights departing
+  in the period, scheduled block minutes, seats sold/capacity,
+  occupancy, open/overdue maintenance counts (current snapshot);
+  fleet status mix and unassigned-flight count. Operational
+  record-keeping only (§13) — the UI says so.
+- `employees` — headcount by department/category/status plus crew
+  assignments on flights departing in the period, by role on flight
+  and top-assigned employees.
+- `refunds` — counts and amounts by status, created-per-day series,
+  amounts PROCESSED in the period, and the refund rate (processed ÷
+  collected in the period) per currency.
+- `transactions` — one ledger across payments (by `createdAt`),
+  refunds (by `createdAt`) and expenses (by `date`) with signed
+  amounts. Totals count only settled money: inflow = PAID/REFUNDED
+  payments, outflow = PROCESSED refunds + expenses. PENDING payments
+  and unprocessed refunds are listed but never counted as moved money.
+
+Money is summed with Prisma.Decimal arithmetic (never JS floats) and
+serialised as two-decimal strings, so report totals reconcile exactly
+with the underlying rows — the test suite proves ₦33,333.33 × 3 =
+₦99,999.99 through the revenue report, as Phase 6 proved it through
+the finance summary. Filters: `from`/`to` on every report (same
+semantics as the finance reports; a bare-date `to` covers its whole
+day) plus per-report filters (status, origin/destination,
+international, department, type, granularity, limit), each validated
+against its enum — an invalid value is a 400, never a silent ignore.
+
+### 2. Admin analytics UI (`frontend/src/app/admin/analytics.tsx`)
+
+A self-gating section on `/admin` (hidden without `reports:read`)
+with a period picker, stat cards (collected revenue, refunds, booking
+count with booked value labelled "not collected", occupancy), two
+hand-rolled SVG bar charts fed verbatim by the report series
+(collected revenue over time; bookings over time — no chart library,
+consistent with the custom-CSS design system), top-routes and
+aircraft-utilization tables, a latest-transactions table with the
+settled-money totals, and the refund rate. Nothing is hardcoded: an
+empty period renders empty charts and "no rows", not placeholder
+numbers.
+
+### 3. Exports (`backend/src/reportExport.ts`, `backend/src/xlsx.ts`)
+
+`GET /api/admin/reports/:report/export?format=pdf|xlsx` behind
+`reports:export` (Super Administrator, Administrator, Finance
+Manager; Operations Manager can read but gets a 403 here — pinned by
+test), audit-logged as `reports.export`. Both formats render from
+the SAME report object the JSON endpoint returns, via one table
+extraction (`reportTables`), so an export cannot disagree with the
+API. PDF via pdfkit (the Phase 5 stack). XLSX via a small in-repo
+writer (`src/xlsx.ts`) that builds genuine SpreadsheetML workbooks
+(one sheet per table, typed numeric cells) zipped with `fflate` —
+an 8 kB library already in the tree via pdfkit's font stack, now
+declared as a direct dependency in `package.json`/`package-lock.json`
+(the only dependency change this phase; `exceljs` was rejected as
+disproportionately heavy for flat report tables). The workbook was
+verified by opening it in LibreOffice Calc and reading the values
+back, and the test suite unzips the export and asserts the exact
+Decimal total appears as a cell.
+
+### Verification
+
+- Backend suite **175/175 against PostgreSQL** (159 + 16 new in
+  `tests/phase8.test.ts`: exact reconciliation for revenue, bookings,
+  passengers, flights, routes, aircraft utilization, employees,
+  refunds and the transactions ledger; the permission matrix —
+  401/403/read-only vs export roles; PDF magic + content-type; XLSX
+  zip structure with the reconciled total as a cell; 400s on invalid
+  filters and formats). Backend `tsc`, frontend typecheck and
+  frontend production build all pass.
+- OpenAPI inventory now pins **85 paths** (18 new: 9 reports × JSON +
+  export), each with a response schema.
+
+### Still open after Phase 8
+
+1. **Phase 9 only** (testing & deployment readiness): Playwright
+   e2e, security assessment, performance pass, production
+   configuration with tested backups, deployment documentation and
+   the administrator user guide. Per Samuel's instruction he is
+   notified when the complete system is ready for deployment — that
+   point comes at the end of Phase 9, not here.
+2. The pre-existing open decisions are unchanged and none blocks
+   Phase 9's build work: Paystack account + test key (§6.1),
+   production PostgreSQL hosting (§6.2), email provider (§6.3),
+   token storage (§6.4), pay-gating policy (§6.5).

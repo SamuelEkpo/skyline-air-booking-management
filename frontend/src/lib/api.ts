@@ -494,6 +494,109 @@ export type RevenueRow = {
   amount: string;
 };
 
+// Phase 8 — reports & analytics (Module M). Every figure is computed by
+// the backend from live rows at request time; money is a decimal string.
+export type ReportPeriod = { from: string | null; to: string | null };
+
+export type RevenueReportData = {
+  report: "revenue";
+  period: ReportPeriod;
+  granularity: "day" | "month";
+  paymentsCount: number;
+  totals: Record<string, { collected: string; refunds: string; net: string }>;
+  series: { period: string; payments: number; currencies: Record<string, { collected: string; refunds: string; net: string }> }[];
+};
+
+export type BookingsReportData = {
+  report: "bookings";
+  period: ReportPeriod;
+  totals: {
+    bookings: number;
+    seatsSold: number;
+    travellers: number;
+    bookedValue: Record<string, string>;
+    cancellationRate: number | null;
+  };
+  byStatus: Record<string, number>;
+  byFareClass: Record<string, number>;
+  byTravellerType: Record<string, number>;
+  series: { date: string; bookings: number; seats: number }[];
+};
+
+export type FlightsReportData = {
+  report: "flights";
+  period: ReportPeriod;
+  totals: { flights: number; capacity: number; seatsSold: number; occupancyRate: number | null };
+  byStatus: Record<string, number>;
+  byAirline: { airline: string; flights: number }[];
+  series: { date: string; flights: number; seatsSold: number; capacity: number }[];
+};
+
+export type RouteReportRow = {
+  route: string;
+  flights: number;
+  bookings: number;
+  seatsSold: number;
+  capacity: number;
+  occupancyRate: number | null;
+  distanceKm: number | null;
+  estimatedDurationMinutes: number | null;
+  isInternational: boolean | null;
+  collected: Record<string, string>;
+};
+
+export type RoutesReportData = { report: "routes"; period: ReportPeriod; rows: RouteReportRow[] };
+
+export type AircraftUtilizationRow = {
+  registration: string;
+  model: string;
+  status: string;
+  flights: number;
+  flightMinutes: number;
+  seatsSold: number;
+  capacity: number;
+  occupancyRate: number | null;
+  maintenanceOpen: number;
+  maintenanceOverdue: number;
+};
+
+export type AircraftReportData = {
+  report: "aircraft-utilization";
+  period: ReportPeriod;
+  fleet: { totalAircraft: number; byStatus: Record<string, number>; assignedFlights: number; unassignedFlights: number };
+  rows: AircraftUtilizationRow[];
+};
+
+export type RefundsReportData = {
+  report: "refunds";
+  period: ReportPeriod;
+  totals: {
+    refunds: number;
+    createdInPeriod: number;
+    processedInPeriod: Record<string, string>;
+    refundRate: Record<string, number | null>;
+  };
+  byStatus: Record<string, number>;
+  amountsByStatus: Record<string, Record<string, string>>;
+};
+
+export type TransactionsReportData = {
+  report: "transactions";
+  period: ReportPeriod;
+  count: number;
+  totals: Record<string, { inflow: string; outflow: string; net: string }>;
+  rows: {
+    type: string; id: string; date: string; currency: string; status: string;
+    direction: string; amount: string; signedAmount: string; description: string;
+  }[];
+};
+
+export const REPORT_NAMES = [
+  "revenue", "bookings", "passengers", "flights", "routes",
+  "aircraft-utilization", "employees", "refunds", "transactions",
+] as const;
+export type ReportName = (typeof REPORT_NAMES)[number];
+
 // Fallback airport directory (mirrors GET /api/airports) so the search
 // form still renders if the API is unreachable.
 export const FALLBACK_AIRPORTS: Airport[] = [
@@ -630,6 +733,30 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
     throw err;
   }
   return data as T;
+}
+
+// Download a file endpoint (Phase 8 report exports) with the same auth
+// headers as api(), saving the response body under `filename`.
+export async function apiDownload(path: string, filename: string): Promise<void> {
+  const authHeaders: Record<string, string> = {};
+  const token = getToken();
+  if (token) authHeaders["Authorization"] = `Bearer ${token}`;
+  const adminKey = getAdminKey();
+  if (adminKey) authHeaders["x-admin-key"] = adminKey;
+  const res = await fetch(`${API}${path}`, { headers: authHeaders });
+  if (!res.ok) {
+    const data = await res.json().catch(() => null);
+    throw new Error(data?.error?.message ?? `Download failed (${res.status})`);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
 }
 
 export function formatMoney(amount: string | number, currency: string): string {

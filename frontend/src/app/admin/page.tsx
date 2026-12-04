@@ -27,6 +27,7 @@ import {
 } from "../../lib/api";
 import OpsSections from "./ops";
 import FinanceSection from "./finance";
+import AnalyticsSection from "./analytics";
 
 function statusBadge(status: string) {
   const cls =
@@ -593,6 +594,9 @@ export default function AdminPage() {
 
           {/* Phase 6: finance (Module J) — self-gating on finance:read. */}
           <FinanceSection />
+
+          {/* Phase 8: analytics & reports (Module M) — self-gating on reports:read. */}
+          <AnalyticsSection />
         </>
       )}
 
