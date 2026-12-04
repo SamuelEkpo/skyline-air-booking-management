@@ -462,7 +462,7 @@ describe("report exports", () => {
     const b = await makeBooking({ userId: user.id, flightId: flight.id });
     await makePayment({ bookingId: b.id, amount: "33333.33", status: "PAID", paidAt: new Date() });
 
-    const res = await admin(request(app).get("/api/admin/reports/revenue/export?format=pdf")).parse(binaryParser);
+    const res = await admin(request(app).get("/api/admin/reports/revenue/export?format=pdf")).parse(binaryParser as never); // Phase 9: @types/superagent stream typing vs NodeJS.ReadableStream
     expect(res.status).toBe(200);
     expect(res.headers["content-type"]).toContain("application/pdf");
     expect(res.headers["content-disposition"]).toContain("skyline-revenue-report.pdf");
@@ -478,7 +478,7 @@ describe("report exports", () => {
       const b = await makeBooking({ userId: user.id, flightId: flight.id });
       await makePayment({ bookingId: b.id, amount: "33333.33", status: "PAID", paidAt: new Date() });
     }
-    const res = await admin(request(app).get("/api/admin/reports/revenue/export?format=xlsx")).parse(binaryParser);
+    const res = await admin(request(app).get("/api/admin/reports/revenue/export?format=xlsx")).parse(binaryParser as never); // Phase 9: @types/superagent stream typing vs NodeJS.ReadableStream
     expect(res.status).toBe(200);
     expect(res.headers["content-type"]).toContain("spreadsheetml");
     const buf = res.body as Buffer;

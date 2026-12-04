@@ -70,6 +70,20 @@ function inPeriod(d: Date | null | undefined, period: ReportPeriod): boolean {
   return true;
 }
 
+// Phase 9 performance pass: the same window as inPeriod, expressed as
+// a Prisma date filter so report builders push it into the query
+// instead of loading full history and filtering in memory. Semantics
+// are identical (from → gte, to → lte; null dates never match a
+// bounded window, and callers that require non-null keep their
+// `not: null`). inPeriod stays as the check for rows fetched for
+// other reasons.
+function periodDateFilter(period: ReportPeriod): { gte?: Date; lte?: Date } {
+  return {
+    ...(period.from ? { gte: period.from } : {}),
+    ...(period.to ? { lte: period.to } : {}),
+  };
+}
+
 function strParam(query: Record<string, unknown>, name: string): string | undefined {
   const v = query[name];
   return typeof v === "string" && v.length > 0 ? v : undefined;
@@ -145,11 +159,11 @@ export async function revenueReport(query: Record<string, unknown>, period: Repo
   const granularityParam = enumParam(query, "granularity", ["day", "month"] as const);
   const [payments, refunds] = await Promise.all([
     prisma.payment.findMany({
-      where: { status: { in: ["PAID", "REFUNDED"] }, paidAt: { not: null } },
+      where: { status: { in: ["PAID", "REFUNDED"] }, paidAt: { not: null, ...periodDateFilter(period) } },
       select: { amount: true, currency: true, paidAt: true },
     }),
     prisma.refund.findMany({
-      where: { status: "PROCESSED", processedAt: { not: null } },
+      where: { status: "PROCESSED", processedAt: { not: null, ...periodDateFilter(period) } },
       select: { amount: true, currency: true, processedAt: true },
     }),
   ]);
@@ -242,6 +256,7 @@ export async function bookingsReport(query: Record<string, unknown>, period: Rep
   const bookings = await prisma.booking.findMany({
     where: {
       ...(status ? { status } : {}),
+      createdAt: periodDateFilter(period),
       ...(origin || destination
         ? { flight: { ...(origin ? { origin } : {}), ...(destination ? { destination } : {}) } }
         : {}),
@@ -399,6 +414,7 @@ export async function flightsReport(query: Record<string, unknown>, period: Repo
   const flights = await prisma.flight.findMany({
     where: {
       ...(status ? { status } : {}),
+      departureAt: periodDateFilter(period),
       ...(origin ? { origin } : {}),
       ...(destination ? { destination } : {}),
     },
@@ -456,6 +472,7 @@ export async function routesReport(query: Record<string, unknown>, period: Repor
   const wantInternational = internationalParam === undefined ? null : internationalParam === "true";
   const [flights, routes] = await Promise.all([
     prisma.flight.findMany({
+      where: { departureAt: periodDateFilter(period) },
       select: {
         id: true, origin: true, destination: true, totalSeats: true,
         availableSeats: true, departureAt: true, routeId: true,
@@ -796,6 +813,7 @@ export async function transactionsReport(query: Record<string, unknown>, period:
   const [payments, refunds, expenses] = await Promise.all([
     want("PAYMENT")
       ? prisma.payment.findMany({
+          where: { createdAt: periodDateFilter(period) },
           select: {
             id: true, amount: true, currency: true, status: true, provider: true,
             createdAt: true, booking: { select: { reference: true } },
@@ -804,6 +822,7 @@ export async function transactionsReport(query: Record<string, unknown>, period:
       : Promise.resolve([] as never[]),
     want("REFUND")
       ? prisma.refund.findMany({
+          where: { createdAt: periodDateFilter(period) },
           select: {
             id: true, amount: true, currency: true, status: true, reason: true,
             createdAt: true, booking: { select: { reference: true } },
@@ -812,6 +831,7 @@ export async function transactionsReport(query: Record<string, unknown>, period:
       : Promise.resolve([] as never[]),
     want("EXPENSE")
       ? prisma.expense.findMany({
+          where: { date: periodDateFilter(period) },
           select: { id: true, amount: true, currency: true, category: true, note: true, date: true },
         })
       : Promise.resolve([] as never[]),

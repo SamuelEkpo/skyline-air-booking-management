@@ -6,3 +6,7 @@ dist/
 *.db-journal
 .DS_Store
 *.tsbuildinfo
+
+# Phase 9: Playwright artifacts
+test-results/
+playwright-report/

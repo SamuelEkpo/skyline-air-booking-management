@@ -13,8 +13,37 @@ import jwt from "jsonwebtoken";
 import { timingSafeEqual } from "crypto";
 import { prisma } from "./prisma";
 
-export const JWT_SECRET = process.env.JWT_SECRET ?? "skyline-dev-jwt-secret-change-me";
-export const ADMIN_API_KEY = process.env.ADMIN_API_KEY ?? "skyline-admin-dev-key";
+const JWT_SECRET_DEV_FALLBACK = "skyline-dev-jwt-secret-change-me";
+export const JWT_SECRET = process.env.JWT_SECRET ?? JWT_SECRET_DEV_FALLBACK;
+const ADMIN_API_KEY_DEV_FALLBACK = "skyline-admin-dev-key";
+export const ADMIN_API_KEY = process.env.ADMIN_API_KEY ?? ADMIN_API_KEY_DEV_FALLBACK;
+
+// Phase 9 — production secret guard (spec §7). The development
+// fallbacks above are documented and public, so a production process
+// that would run on them is refused at startup instead of silently
+// accepting forgeable tokens / a known admin key. Called once from
+// src/server.ts; tests import the app without starting the server
+// and never run with NODE_ENV=production.
+export function assertProductionSecrets(): void {
+  if (process.env.NODE_ENV !== "production") return;
+  const problems: string[] = [];
+  if (!process.env.JWT_SECRET || process.env.JWT_SECRET === JWT_SECRET_DEV_FALLBACK) {
+    problems.push("JWT_SECRET is unset or still the documented development default");
+  }
+  if (!process.env.ADMIN_API_KEY || process.env.ADMIN_API_KEY === ADMIN_API_KEY_DEV_FALLBACK) {
+    problems.push("ADMIN_API_KEY is unset or still the documented development default");
+  }
+  if (process.env.JWT_SECRET && process.env.JWT_SECRET.length < 32) {
+    problems.push("JWT_SECRET is shorter than 32 characters");
+  }
+  if (problems.length > 0) {
+    throw new Error(
+      "Refusing to start in production: " + problems.join("; ") +
+      ". Set real random secrets in the environment (see docs/production-checklist.md)."
+    );
+  }
+}
+
 const TOKEN_TTL = "7d";
 
 export interface AuthUser {

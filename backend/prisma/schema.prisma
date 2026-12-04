@@ -452,6 +452,8 @@ model Booking {
 
   @@index([userId])
   @@index([flightId])
+  // Phase 9: period-windowed report queries filter bookings by createdAt.
+  @@index([createdAt])
 }
 
 // Phase 4 — the named travellers on a booking (roadmap §3: the key
@@ -619,6 +621,8 @@ model Payment {
 
   @@index([bookingId])
   @@index([status])
+  // Phase 9: revenue/finance period queries filter PAID payments by paidAt.
+  @@index([status, paidAt])
 }
 
 // Phase 6 — refunds (spec Module J, roadmap §3/§5): a refund is its

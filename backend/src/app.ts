@@ -119,8 +119,16 @@ import {
 export const app = express();
 // Phase 1 close-out hardening: secure headers (helmet) + CORS for the
 // existing frontend (cors() defaults, unchanged behaviour) + JSON body.
+// Phase 9: when CORS_ORIGIN is set (comma-separated allowlist), only
+// those origins are allowed; production must set it (see
+// docs/production-checklist.md). Unset keeps the permissive default
+// the demo and the test-suite rely on.
+const corsAllowlist = (process.env.CORS_ORIGIN ?? "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
 app.use(helmet());
-app.use(cors());
+app.use(cors(corsAllowlist.length > 0 ? { origin: corsAllowlist } : undefined));
 // Phase 6: the Paystack webhook must see the RAW request body — its
 // signature is an HMAC of the exact bytes — so this path gets the raw
 // parser before the JSON parser below (body-parser marks the request

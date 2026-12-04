@@ -777,3 +777,120 @@ Decimal total appears as a cell.
    Phase 9's build work: Paystack account + test key (§6.1),
    production PostgreSQL hosting (§6.2), email provider (§6.3),
    token storage (§6.4), pay-gating policy (§6.5).
+
+## Phase 9 — Testing & deployment readiness (2026-12-04, branch `phase9-readiness`)
+
+The final phase of the roadmap (§5 Phase 9, spec §7/§10/§14): prove
+the whole system end-to-end, assess security, measure performance,
+and package production operations. No new product features; the
+findings below include the defects fixed on the way.
+
+### End-to-end testing (roadmap Phase 9 item 1)
+
+- Playwright suite added (`frontend/e2e/journeys.spec.ts`,
+  `@playwright/test` 1.65.2): passenger journey (search → book →
+  pay via a local stub Paystack → ticket valid → per-passenger
+  check-in → boarding pass QR → API boarding validation, second
+  scan refused ALREADY_BOARDED), admin journey (unlock → analytics
+  → revenue PDF download → support queue shows a passenger ticket),
+  and an API security smoke test (admin stats 401 anonymous /
+  403 passenger). `frontend/e2e/run.sh` (`npm run test:e2e`) boots
+  the whole stack itself: dedicated e2e database (migrate-reset +
+  seed), stub gateway on :4500, the backend in **production mode**
+  with test-only secrets on :4100 (which also exercises the new
+  production secret guard on every run), built frontend on :3100.
+- **Environment limitation, stated plainly:** the build VM's
+  sandboxed Chromium is network-isolated from localhost
+  (page.goto → ERR_CONNECTION_REFUSED while host curl succeeds;
+  Playwright's own Chromium download is egress-blocked), so the two
+  browser-driving tests cannot execute in this VM. The identical
+  journey is verified at HTTP level by `frontend/e2e/api-journey.cjs`
+  (the exact calls the UI makes): **25/25 checks pass**, and the
+  Playwright API-level test passes. The browser tests are expected
+  to pass on any normal machine/CI — they were not weakened or
+  skipped to make this environment look greener.
+- Defect found by the journey work and fixed: none in product code —
+  the single initial failure was a wrong status expectation in the
+  journey script itself (per-passenger check-in returns 201).
+
+### Security assessment (item 2) — docs/security-assessment.md
+
+- Auth/RBAC re-verified against the permission matrix (existing
+  per-phase suites), Prisma parameterisation throughout (zero raw
+  SQL), helmet headers, login/booking rate limits, HMAC webhook
+  verification, signed boarding QR payloads, secrets scan of all
+  tracked files (no live keys; only `.env.example` templates).
+- **Fix 1 — production secret guard:** `assertProductionSecrets()`
+  (src/auth.ts, called from src/server.ts) refuses to boot in
+  production when JWT_SECRET/ADMIN_API_KEY are unset, still the
+  documented dev defaults, or the JWT secret is < 32 chars
+  (`tests/phase9.test.ts`).
+- **Fix 2 — CORS allowlist:** `CORS_ORIGIN` (comma-separated) is
+  honoured when set; production must set it (checklist).
+- **Dependency audit:** `npm audit` is blocked by this
+  environment's registry policy (403), so the lockfiles were
+  audited against OSV (353 packages). 21 initial findings, all in
+  dev tooling, none in runtime dependencies. Fixed: vitest
+  2.1.9 → 3.2.7 (incl. the critical Vitest UI-server GHSA) and a
+  postcss override to ^8.5.10 (frontend re-audit clean). Residual:
+  7 backend dev-only findings (@vitest/mocker, tinypool — fixed
+  upstream only in vitest 4.x, whose install failed in this
+  environment's npm and was rolled back; effect, deepmerge-ts via
+  the Prisma CLI) — documented with reasoning in the assessment.
+- Residual decisions recorded, not hidden: token storage (§6.4),
+  shared break-glass admin key (roadmap §4.3 step 4), per-process
+  rate limiting (single-instance assumption).
+
+### Performance pass (item 3) — docs/performance-notes.md
+
+- Measured with `backend/scripts/perf-check.cjs` against local
+  PostgreSQL at seed scale and at 5,030 bookings / 5,030 payments.
+  Reads 3–6 ms mean; sequential booking POST 41–57 ms; 20 parallel
+  searches ≤ 98 ms wall; 10 parallel same-flight bookings all
+  succeed with row-lock serialisation (no oversell by design).
+- Bottleneck found and fixed: report builders loaded full history
+  and filtered the period in memory (transactions report 368 ms
+  mean at 5k rows). Period windows are now pushed into the Prisma
+  queries (`periodDateFilter` in src/reports.ts) with supporting
+  indexes `Payment(status, paidAt)` and `Booking(createdAt)`
+  (migration `20261204094943_phase9_report_indexes`). 30-day-window
+  reports after the fix: revenue 48 ms, bookings 50 ms,
+  transactions 58 ms mean. Phase 8's report suite passes unchanged
+  (16/16), pinning identical outputs.
+
+### Production configuration (item 4)
+
+- `backend/.env.production.example` (names + guidance only),
+  `docs/deployment.md` (Render blueprint: build/start commands,
+  migrate deploy, webhook registration, rollback),
+  `docs/production-checklist.md`, `docs/admin-guide.md`.
+- **Backup/restore tested, not just documented:** dump of the
+  5,030-booking scale database via `backend/scripts/backup.sh` =
+  645,689 bytes (custom format, integrity-listed); restore via
+  `backend/scripts/restore.sh` into a scratch database reproduced
+  identical row counts (Booking 5,030, Payment 5,030, Ticket 20,
+  Flight 304, User 29, PAID payments 5,000).
+
+### Verification
+
+- Backend suite **181/181 against PostgreSQL** (175 + 6 new in
+  `tests/phase9.test.ts`: production-guard and CORS-allowlist
+  cases), via the canonical `npm test` (pretest prepares the test
+  database). Backend `tsc` + production build clean; frontend
+  typecheck + production build clean; OpenAPI inventory unchanged
+  at 85 paths (no API surface change this phase).
+- One procedural note for future runs: invoking `vitest` directly
+  bypasses the `pretest` database preparation and can show
+  misleading failures on a stale test DB — always use `npm test`.
+
+### State at the end of Phase 9
+
+The build programme in the roadmap is complete: Modules A–M are
+implemented and test-verified, and the system is **ready for
+deployment**. What remains is not build work but Samuel's go-live
+gates, listed in `docs/production-checklist.md`: merge the phase
+branches to `main` in order and deploy; choose production
+PostgreSQL hosting (Neon recommended, §6.2); Paystack account +
+test key + sandbox run (§6.1); email provider (§6.3); token-storage
+decision (§6.4); pay-gating confirmation (§6.5); production secrets
++ CORS_ORIGIN + domain. Nothing has been merged or deployed.
