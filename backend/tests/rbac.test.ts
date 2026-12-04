@@ -20,6 +20,8 @@ import {
 
 beforeEach(async () => {
   await prisma.payment.deleteMany();
+  await prisma.seatReservation.deleteMany();
+  await prisma.bookingPassenger.deleteMany();
   await prisma.booking.deleteMany();
   await prisma.auditLog.deleteMany();
   await prisma.user.deleteMany();

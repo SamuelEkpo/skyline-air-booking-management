@@ -4,8 +4,13 @@ import { useState } from "react";
 import {
   Airport,
   Booking,
+  FareClass,
+  Flight,
+  SeatMap,
   api,
   airportCity,
+  fareClassLabel,
+  FARE_CLASSES,
   fetchAirports,
   formatDate,
   formatMoney,
@@ -124,6 +129,16 @@ export default function ManagePage() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  // Phase 4 — booking modification state.
+  const [modOpen, setModOpen] = useState(false);
+  const [modDate, setModDate] = useState("");
+  const [modFlights, setModFlights] = useState<Flight[] | null>(null);
+  const [modFlightId, setModFlightId] = useState<string>("");
+  const [modClass, setModClass] = useState<FareClass>("ECONOMY");
+  const [modSeatMap, setModSeatMap] = useState<SeatMap | null>(null);
+  const [modSeats, setModSeats] = useState<(string | null)[]>([]);
+  const [modDuplicate, setModDuplicate] = useState<string | null>(null);
+
   useEffect(() => {
     fetchAirports().then(setAirports);
     // Deep link from My bookings: /manage?ref=SKY-XXXXXX
@@ -166,6 +181,86 @@ export default function ManagePage() {
       setNotice(`You're checked in — seat ${data.checkIn?.seat}, gate ${data.checkIn?.gate}. Your boarding pass is below.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Check-in failed. Please try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Phase 4 — modification helpers. Seat holds do not transfer to the
+  // new flight: travellers re-pick from the new flight's seat map (one
+  // dropdown per seated traveller) or leave seats to check-in.
+  const seatedTravellers = (booking?.passengers ?? []).filter((p) => p.type !== "INFANT");
+
+  async function findModFlights() {
+    if (!booking || !modDate) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const qs = new URLSearchParams({
+        origin: booking.flight.origin,
+        destination: booking.flight.destination,
+        date: modDate,
+        passengers: String(Math.max(booking.seats, 1)),
+      });
+      const data = await api<{ outbound: Flight[] }>(`/api/flights/search?${qs}`);
+      setModFlights(data.outbound);
+      setModFlightId("");
+      setModSeatMap(null);
+      setModSeats([]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not search flights.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function pickModFlight(flightId: string) {
+    setModFlightId(flightId);
+    setModSeatMap(null);
+    setModSeats(seatedTravellers.map(() => null));
+    setModDuplicate(null);
+    if (!flightId) return;
+    try {
+      const map = await api<SeatMap>(`/api/flights/${flightId}/seats`);
+      setModSeatMap(map);
+    } catch {
+      setModSeatMap(null);
+    }
+  }
+
+  async function submitModify(allowDuplicate: boolean) {
+    if (!booking || !modFlightId) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const data = await api<Booking>(`/api/bookings/${booking.reference}/modify`, {
+        method: "POST",
+        body: JSON.stringify({
+          flightId: modFlightId,
+          fareClass: modClass,
+          seatAssignments: modSeats.length > 0 ? modSeats : undefined,
+          allowDuplicate: allowDuplicate || undefined,
+        }),
+      });
+      setBooking(data);
+      setModOpen(false);
+      setModDuplicate(null);
+      const diff = Number(data.modification?.fareDifference ?? 0);
+      setNotice(
+        `Your booking was moved to flight ${data.flight.flightNumber} (${fareClassLabel(data.fareClass)}). ` +
+          (diff > 0
+            ? `Fare difference: ${formatMoney(diff, data.currency)} — payment is a stub in this demo, so nothing was charged.`
+            : diff < 0
+              ? `Fare difference: −${formatMoney(Math.abs(diff), data.currency)} — payment is a stub in this demo, so nothing was refunded.`
+              : "No fare difference."),
+      );
+    } catch (err) {
+      const e = err as Error & { code?: string };
+      if (e.code === "DUPLICATE_BOOKING" && !allowDuplicate) {
+        setModDuplicate(e.message);
+      } else {
+        setError(err instanceof Error ? err.message : "Modification failed. Please try again.");
+      }
     } finally {
       setBusy(false);
     }
@@ -257,6 +352,25 @@ export default function ManagePage() {
             <dd>
               {booking.passenger.firstName} {booking.passenger.lastName} ({booking.passenger.email})
             </dd>
+            <dt>Class</dt>
+            <dd>{fareClassLabel(booking.fareClass)}</dd>
+            {booking.passengers && booking.passengers.length > 0 && (
+              <>
+                <dt>Travellers</dt>
+                <dd>
+                  <ul style={{ margin: 0, paddingLeft: "1.1rem" }}>
+                    {booking.passengers.map((p) => (
+                      <li key={p.id}>
+                        {p.firstName} {p.lastName} — {p.type.charAt(0) + p.type.slice(1).toLowerCase()}
+                        {p.seat ? ` · Seat ${p.seat}` : p.type === "INFANT" ? " · Lap infant" : " · Seat at check-in"}
+                        {" · "}
+                        {formatMoney(p.fareAmount, booking.currency)}
+                      </li>
+                    ))}
+                  </ul>
+                </dd>
+              </>
+            )}
             <dt>Seats</dt>
             <dd>{booking.seats}</dd>
             <dt>Aircraft</dt>
@@ -294,13 +408,126 @@ export default function ManagePage() {
                 {busy ? "Checking in…" : "Check in online"}
               </button>
               <p style={{ color: "var(--muted)", fontSize: "0.88rem", marginTop: "0.55rem" }}>
-                Online check-in is open from booking until departure in this demo. We&apos;ll assign
-                your seat and issue your boarding pass right away.
+                Online check-in is open from booking until departure in this demo. Seats you picked
+                at booking are kept; any traveller without one is assigned a seat in your cabin
+                class, and your boarding pass is issued right away.
               </p>
             </div>
           )}
 
           {booking.checkIn && booking.status === "CHECKED_IN" && <BoardingPass booking={booking} />}
+
+          {booking.status === "CONFIRMED" && (
+            <div style={{ marginTop: "1.2rem" }}>
+              {!modOpen ? (
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => {
+                    setModOpen(true);
+                    setModDate(booking.flight.departureAt.slice(0, 10));
+                    setModClass(booking.fareClass);
+                    setModFlights(null);
+                    setModFlightId("");
+                    setModDuplicate(null);
+                  }}
+                >
+                  Change flight or class
+                </button>
+              ) : (
+                <div className="panel" style={{ marginTop: 0 }}>
+                  <h3 style={{ marginTop: 0 }}>Change flight or class</h3>
+                  <p style={{ color: "var(--muted)", fontSize: "0.9rem" }}>
+                    Your travellers stay the same. Seat picks do not transfer — re-pick below or
+                    leave seats to check-in. Any fare difference is shown before you confirm; with
+                    the demo payment stub, no money is charged or refunded.
+                  </p>
+                  <div className="form-grid">
+                    <label className="field">
+                      New date
+                      <input type="date" value={modDate} onChange={(e) => setModDate(e.target.value)} />
+                    </label>
+                    <label className="field">
+                      Cabin class
+                      <select value={modClass} onChange={(e) => setModClass(e.target.value as FareClass)}>
+                        {FARE_CLASSES.map((c) => (
+                          <option key={c.value} value={c.value}>
+                            {c.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                  <button type="button" className="btn btn-ghost btn-sm" onClick={() => void findModFlights()} disabled={busy || !modDate}>
+                    Find flights on this route
+                  </button>
+                  {modFlights !== null && (
+                    <div style={{ marginTop: "0.8rem" }}>
+                      {modFlights.length === 0 && (
+                        <p style={{ color: "var(--muted)" }}>No flights on this route for that date.</p>
+                      )}
+                      {modFlights.map((mf) => (
+                        <label key={mf.id} style={{ display: "flex", gap: "0.6rem", alignItems: "center", padding: "0.45rem 0" }}>
+                          <input
+                            type="radio"
+                            name="mod-flight"
+                            checked={modFlightId === mf.id}
+                            onChange={() => void pickModFlight(mf.id)}
+                          />
+                          <span>
+                            {mf.flightNumber} · {formatTime(mf.departureAt)} → {formatTime(mf.arrivalAt)} ·{" "}
+                            {formatDate(mf.departureAt)} · {mf.availableSeats} seats left
+                            {mf.id === booking.flight.id ? " · (current flight)" : ""}
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                  )}
+                  {modSeatMap && modFlightId && seatedTravellers.length > 0 && (
+                    <div className="form-grid" style={{ marginTop: "0.8rem" }}>
+                      {seatedTravellers.map((p, i) => (
+                        <label className="field" key={p.id}>
+                          Seat for {p.firstName} {p.lastName} (optional)
+                          <select
+                            value={modSeats[i] ?? ""}
+                            onChange={(e) => {
+                              const v = e.target.value || null;
+                              setModSeats((prev) => prev.map((s, idx) => (idx === i ? v : s)));
+                            }}
+                          >
+                            <option value="">Assign at check-in</option>
+                            {modSeatMap.seats
+                              .filter((s) => s.fareClass === modClass && (s.status === "AVAILABLE" || modSeats[i] === s.seat))
+                              .map((s) => (
+                                <option key={s.seat} value={s.seat} disabled={modSeats.some((x, idx) => idx !== i && x === s.seat)}>
+                                  Seat {s.seat}
+                                </option>
+                              ))}
+                          </select>
+                        </label>
+                      ))}
+                    </div>
+                  )}
+                  {modDuplicate && (
+                    <div className="notice notice-amber" role="alert" style={{ marginTop: "0.8rem", display: "flex", gap: "0.7rem", alignItems: "center", flexWrap: "wrap" }}>
+                      <span style={{ fontWeight: 600 }}>{modDuplicate}</span>
+                      <button type="button" className="btn btn-gold btn-sm" disabled={busy} onClick={() => void submitModify(true)}>
+                        Move anyway
+                      </button>
+                    </div>
+                  )}
+                  <div style={{ marginTop: "1rem", display: "flex", gap: "0.7rem", flexWrap: "wrap" }}>
+                    <button type="button" className="btn btn-primary" disabled={busy || !modFlightId} onClick={() => void submitModify(false)}>
+                      {busy ? "Moving…" : "Confirm change"}
+                    </button>
+                    <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => setModOpen(false)}>
+                      Keep my flight
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {booking.status !== "CANCELLED" &&
             (confirmingCancel ? (

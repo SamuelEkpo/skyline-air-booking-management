@@ -25,6 +25,28 @@ import {
 } from "./employees";
 import { openApiSpec, docsHtml } from "./openapi";
 import {
+  FARE_CLASSES,
+  isFareClass,
+  type FareClass,
+  fareFor,
+  classCapacities,
+  classSeatRange,
+  classSoldMap,
+  fareClassesForFlight,
+  fareClassesForFlights,
+  takenSeats,
+  seatMapForFlight,
+  seatLabel,
+  seatIndex,
+  normalizeSeatLabel,
+  farePolicyJson,
+  validateTravellers,
+  seatedCount,
+  totalFare,
+  findDuplicateBooking,
+  type TravellerInput,
+} from "./reservations";
+import {
   FLIGHT_STATUSES,
   isFlightStatus,
   canTransitionFlight,
@@ -128,6 +150,12 @@ function flightJson(f: any) {
     totalSeats: f.totalSeats,
     availableSeats: f.availableSeats,
     status: f.status,
+    // Phase 4: per-class fares + remaining class inventory, attached
+    // by the handlers that serve flights (search, detail, bookings,
+    // admin list) via fareClassesForFlight(s) — see src/reservations.ts
+    // for the fare policy. Absent (null) on responses that did not
+    // compute it (e.g. flight create/edit confirmations).
+    fareClasses: f.__fareClasses ?? null,
   };
 }
 
@@ -146,6 +174,20 @@ function bookingJson(b: any) {
     reference: b.reference,
     status: b.status,
     seats: b.seats,
+    // Phase 4: the booking's cabin/fare class and its named travellers
+    // (BookingPassenger rows) with per-traveller fare snapshots and
+    // seats. `passenger` below remains the booker/contact (lead).
+    fareClass: b.fareClass ?? "ECONOMY",
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    passengers: (b.passengers ?? []).map((p: any) => ({
+      id: p.id,
+      firstName: p.firstName,
+      lastName: p.lastName,
+      type: p.type,
+      fareClass: p.fareClass,
+      fareAmount: money(p.fareAmount),
+      seat: p.seat ?? null,
+    })),
     totalAmount: money(b.totalAmount),
     currency: b.currency,
     // Phase 3 check-in state (null until the booking is checked in).
@@ -183,7 +225,26 @@ const bookingInclude = {
   user: true,
   flight: { include: { aircraft: true } },
   payments: { orderBy: { createdAt: "desc" as const }, take: 1 },
+  // Phase 4: travellers in booking order (lead first).
+  passengers: { orderBy: { createdAt: "asc" as const } },
 };
+
+// Phase 4: attach computed fare-class data to a booking's flight so
+// bookingJson → flightJson can carry it (search → booking → admin use
+// the same shape). Mutates and returns the booking for chaining.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function bookingWithClasses<T extends { flight: any }>(b: T): Promise<T> {
+  if (b?.flight) b.flight.__fareClasses = await fareClassesForFlight(b.flight, money);
+  return b;
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function bookingsWithClasses<T extends { flight: any }>(list: T[]): Promise<T[]> {
+  const flights = [...new Map(list.map((b) => [b.flight.id, b.flight])).values()];
+  const map = await fareClassesForFlights(flights, money);
+  for (const b of list) b.flight.__fareClasses = map.get(b.flight.id) ?? null;
+  return list;
+}
 
 // Flight reads that feed flightJson include the assigned aircraft so
 // the fleet assignment is visible wherever a flight is displayed.
@@ -275,7 +336,7 @@ app.get("/api/auth/bookings", requireAuth, async (req: Request, res: Response) =
     orderBy: { createdAt: "desc" },
     include: bookingInclude,
   });
-  return res.json({ bookings: bookings.map(bookingJson) });
+  return res.json({ bookings: (await bookingsWithClasses(bookings)).map(bookingJson) });
 });
 
 function dayRange(dateStr: string): { start: Date; end: Date } | null {
@@ -342,25 +403,79 @@ app.get("/api/flights/search", async (req: Request, res: Response) => {
     if (found) ret = applyFilters(found);
   }
 
+  // Phase 4: search results carry per-class fares and class inventory
+  // so the booking flow can offer classes without another round-trip.
+  const classMap = await fareClassesForFlights([...outbound, ...(ret ?? [])], money);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  for (const f of [...outbound, ...(ret ?? [])]) (f as any).__fareClasses = classMap.get(f.id) ?? null;
+
   return res.json({ outbound: outbound.map(flightJson), return: (ret ?? []).map(flightJson) });
 });
 
 app.get("/api/flights/:id", async (req: Request, res: Response) => {
   const flight = await prisma.flight.findUnique({ where: { id: req.params.id }, include: flightInclude });
   if (!flight) return error(res, 404, "FLIGHT_NOT_FOUND", "No flight exists with that id.");
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  (flight as any).__fareClasses = await fareClassesForFlight(flight, money);
   return res.json(flightJson(flight));
 });
 
+// Phase 4 — the flight's seat map (Module C seat selection): every
+// seat with its cabin class and whether it is already held, plus the
+// fare classes and the fare policy verbatim, so a caller can render a
+// seat picker and price it without hidden rules.
+app.get("/api/flights/:id/seats", async (req: Request, res: Response) => {
+  const flight = await prisma.flight.findUnique({ where: { id: req.params.id }, include: flightInclude });
+  if (!flight) return error(res, 404, "FLIGHT_NOT_FOUND", "No flight exists with that id.");
+  return res.json({
+    flightId: flight.id,
+    flightNumber: flight.flightNumber,
+    totalSeats: flight.totalSeats,
+    seatsPerRow: 6,
+    fareClasses: await fareClassesForFlight(flight, money),
+    policy: farePolicyJson(),
+    seats: await seatMapForFlight(flight),
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Booking creation (Phase 4 reservation engine). Two request shapes:
+//  - Current: { flightId, fareClass?, passengers: [{ firstName, lastName,
+//    type: ADULT|CHILD|INFANT, seat? }], passenger?: {contact}, allowDuplicate? }
+//    The booker/contact is `passenger` for guests (required) or the
+//    signed-in account. Travellers are stored as BookingPassenger rows
+//    with per-traveller fare snapshots; chosen seats become
+//    SeatReservations inside the same transaction.
+//  - Legacy (pre-Phase-4 clients, kept working): { flightId, seats,
+//    passenger } — one ECONOMY booking for `seats` seats under the lead
+//    passenger, exactly as before; a single ADULT BookingPassenger row
+//    records the lead with the whole fare (no other traveller names
+//    exist in this shape and none are fabricated).
+// Fare policy (class multipliers, child/infant pricing, infant lap
+// rule) lives in src/reservations.ts and is exposed by
+// GET /api/flights/:id/seats.
+// ---------------------------------------------------------------------------
+
+function duplicateError(res: Response, reference: string) {
+  return res.status(409).json({
+    error: {
+      code: "DUPLICATE_BOOKING",
+      message:
+        `This looks like a duplicate of booking ${reference}: the same booker already holds an active booking for one of these travellers on this flight. ` +
+        "If booking again is intentional, resubmit with allowDuplicate set to true.",
+      duplicateOf: reference,
+    },
+  });
+}
+
 app.post("/api/bookings", bookingLimiter, optionalAuth, async (req: Request, res: Response) => {
-  const { flightId, seats, passenger } = req.body ?? {};
+  const { flightId, passenger } = req.body ?? {};
   // Signed-in passengers book under their account (passenger block may be
   // omitted — the account supplies name/email). Guests must supply it, as
   // before Phase 3.
   const account = req.authUser;
   if (
     !flightId ||
-    !Number.isInteger(seats) ||
-    seats < 1 ||
     (!account &&
       (!passenger?.firstName ||
         !passenger?.lastName ||
@@ -368,13 +483,48 @@ app.post("/api/bookings", bookingLimiter, optionalAuth, async (req: Request, res
         typeof passenger.email !== "string" ||
         !passenger.email.includes("@")))
   ) {
-    return error(res, 400, "VALIDATION_ERROR", "flightId, a positive integer seats, and passenger firstName, lastName and a valid email are required.");
+    return error(res, 400, "VALIDATION_ERROR", "flightId and passenger firstName, lastName and a valid email are required (guests).");
+  }
+
+  const fareClass: FareClass = req.body?.fareClass ?? "ECONOMY";
+  if (!isFareClass(fareClass)) {
+    return error(res, 400, "VALIDATION_ERROR", `fareClass must be one of: ${FARE_CLASSES.join(", ")}.`);
   }
 
   const flight = await prisma.flight.findUnique({ where: { id: flightId } });
   if (!flight) return error(res, 404, "FLIGHT_NOT_FOUND", "No flight exists with that id.");
   if (flight.status === "CANCELLED") return error(res, 409, "FLIGHT_NOT_BOOKABLE", "This flight is cancelled and cannot be booked.");
-  if (flight.availableSeats < seats) return error(res, 409, "INSUFFICIENT_SEATS", "This flight does not have enough available seats.");
+
+  // Travellers: the current shape lists them; the legacy shape derives
+  // the seat count from `seats` and records only the lead.
+  let travellers: TravellerInput[] | null = null;
+  if (req.body?.passengers !== undefined) {
+    const v = validateTravellers(req.body.passengers, flight, fareClass);
+    if ("error" in v) return error(res, 400, "VALIDATION_ERROR", v.error);
+    travellers = v.travellers;
+    if (req.body.seats !== undefined && req.body.seats !== seatedCount(travellers)) {
+      return error(res, 400, "VALIDATION_ERROR", "seats, when given alongside passengers, must equal the number of seated passengers (adults + children; infants hold no seat).");
+    }
+  } else if (!Number.isInteger(req.body?.seats) || req.body.seats < 1) {
+    return error(res, 400, "VALIDATION_ERROR", "Either passengers (the travellers list) or a positive integer seats is required.");
+  }
+  const seatsNeeded = travellers ? seatedCount(travellers) : (req.body.seats as number);
+
+  if (flight.availableSeats < seatsNeeded) return error(res, 409, "INSUFFICIENT_SEATS", "This flight does not have enough available seats.");
+  const soldByClass = await classSoldMap(flight.id);
+  if (classCapacities(flight.totalSeats)[fareClass] - soldByClass[fareClass] < seatsNeeded) {
+    return error(res, 409, "CLASS_UNAVAILABLE", `The ${fareClass} cabin does not have ${seatsNeeded} seat${seatsNeeded === 1 ? "" : "s"} left on this flight.`);
+  }
+  // Early seat-hold check for a friendly error; the SeatReservation
+  // unique constraint inside the transaction is the real guarantee.
+  if (travellers) {
+    const wanted = travellers.map((t) => t.seat).filter((s): s is string => Boolean(s));
+    if (wanted.length > 0) {
+      const taken = await takenSeats(flight.id);
+      const clash = wanted.find((s) => taken.has(s));
+      if (clash) return error(res, 409, "SEAT_TAKEN", `Seat ${clash} has just been taken on this flight. Please pick another seat.`);
+    }
+  }
 
   const user = account
     ? await prisma.user.findUnique({ where: { id: account.id } })
@@ -390,6 +540,17 @@ app.post("/api/bookings", bookingLimiter, optionalAuth, async (req: Request, res
       });
   if (!user) return error(res, 401, "INVALID_TOKEN", "Your session has expired or is invalid. Please sign in again.");
 
+  // Duplicate detection (spec Module C): same booker + a traveller with
+  // the same name already holding an active booking on this flight.
+  if (!req.body?.allowDuplicate) {
+    const dup = await findDuplicateBooking({
+      flightId: flight.id,
+      bookerEmail: user.email,
+      travellers: travellers ?? [{ firstName: user.firstName, lastName: user.lastName }],
+    });
+    if (dup) return duplicateError(res, dup.reference);
+  }
+
   // Generate a unique booking reference (retry on the rare collision).
   let reference = generateBookingReference();
   for (let attempt = 0; attempt < 10; attempt++) {
@@ -398,32 +559,81 @@ app.post("/api/bookings", bookingLimiter, optionalAuth, async (req: Request, res
     reference = generateBookingReference();
   }
 
+  let failure: string | null = null;
   const booking = await prisma.$transaction(async (tx) => {
     const fresh = await tx.flight.findUnique({ where: { id: flightId } });
-    if (!fresh || fresh.availableSeats < seats) {
+    if (!fresh || fresh.availableSeats < seatsNeeded) {
       throw new Error("INSUFFICIENT_SEATS");
+    }
+    // Re-check class inventory inside the transaction so concurrent
+    // bookings cannot oversell a cabin (roadmap Phase 4 exit test).
+    const groups = await tx.booking.groupBy({
+      by: ["fareClass"],
+      where: { flightId, status: { not: "CANCELLED" } },
+      _sum: { seats: true },
+    });
+    const soldNow = groups.find((g) => g.fareClass === fareClass)?._sum.seats ?? 0;
+    if (classCapacities(fresh.totalSeats)[fareClass] - soldNow < seatsNeeded) {
+      throw new Error("CLASS_UNAVAILABLE");
     }
     await tx.flight.update({
       where: { id: flightId },
-      data: { availableSeats: { decrement: seats } },
+      data: { availableSeats: { decrement: seatsNeeded } },
     });
+    const total = travellers
+      ? totalFare(fresh.price, fareClass, travellers)
+      : Math.round(fresh.price * seatsNeeded * 100) / 100;
     const created = await tx.booking.create({
       data: {
         reference,
         userId: user.id,
         flightId,
-        seats,
-        totalAmount: fresh.price * seats,
+        seats: seatsNeeded,
+        totalAmount: total,
         currency: fresh.currency,
         status: "CONFIRMED",
+        fareClass,
       },
     });
+    if (travellers) {
+      for (const t of travellers) {
+        const bp = await tx.bookingPassenger.create({
+          data: {
+            bookingId: created.id,
+            firstName: t.firstName,
+            lastName: t.lastName,
+            type: t.type,
+            fareClass,
+            fareAmount: fareFor(fresh.price, fareClass, t.type),
+            seat: t.seat ?? null,
+          },
+        });
+        if (t.seat) {
+          await tx.seatReservation.create({
+            data: { flightId, seat: t.seat, bookingId: created.id, bookingPassengerId: bp.id },
+          });
+        }
+      }
+    } else {
+      // Legacy shape: a single lead row carrying the whole fare.
+      await tx.bookingPassenger.create({
+        data: {
+          bookingId: created.id,
+          firstName: user.firstName,
+          lastName: user.lastName,
+          type: "ADULT",
+          fareClass,
+          fareAmount: total,
+          seat: null,
+        },
+      });
+    }
     // Payment STUB: record the intent only. No provider is integrated and
     // no money is collected in this build (docs/mvp-scope.md).
     await tx.payment.create({
       data: {
         bookingId: created.id,
-        amount: fresh.price * seats,
+        amount: total,
         currency: fresh.currency,
         status: "PENDING",
         provider: "STUB",
@@ -433,13 +643,30 @@ app.post("/api/bookings", bookingLimiter, optionalAuth, async (req: Request, res
       where: { id: created.id },
       include: bookingInclude,
     });
-  }).catch((e: Error) => {
-    if (e.message === "INSUFFICIENT_SEATS") return null;
+  }).catch((e: Error & { code?: string }) => {
+    if (e.message === "INSUFFICIENT_SEATS" || e.message === "CLASS_UNAVAILABLE") {
+      failure = e.message;
+      return null;
+    }
+    // SeatReservation @@unique([flightId, seat]) fired: a concurrent
+    // request took one of the chosen seats first.
+    if (e.code === "P2002") {
+      failure = "SEAT_TAKEN";
+      return null;
+    }
     throw e;
   });
 
-  if (!booking) return error(res, 409, "INSUFFICIENT_SEATS", "This flight does not have enough available seats.");
-  return res.status(201).json(bookingJson(booking));
+  if (!booking) {
+    if (failure === "CLASS_UNAVAILABLE") {
+      return error(res, 409, "CLASS_UNAVAILABLE", `The ${fareClass} cabin sold out on this flight.`);
+    }
+    if (failure === "SEAT_TAKEN") {
+      return error(res, 409, "SEAT_TAKEN", "One of the selected seats has just been taken on this flight. Please pick another seat.");
+    }
+    return error(res, 409, "INSUFFICIENT_SEATS", "This flight does not have enough available seats.");
+  }
+  return res.status(201).json(bookingJson(await bookingWithClasses(booking)));
 });
 
 app.get("/api/bookings/:reference", async (req: Request, res: Response) => {
@@ -448,7 +675,7 @@ app.get("/api/bookings/:reference", async (req: Request, res: Response) => {
     include: bookingInclude,
   });
   if (!booking) return error(res, 404, "BOOKING_NOT_FOUND", "No booking exists with that reference.");
-  return res.json(bookingJson(booking));
+  return res.json(bookingJson(await bookingWithClasses(booking)));
 });
 
 app.post("/api/bookings/:reference/cancel", async (req: Request, res: Response) => {
@@ -473,6 +700,15 @@ app.post("/api/bookings/:reference/cancel", async (req: Request, res: Response) 
       where: { bookingId: booking.id, status: "PENDING" },
       data: { status: "CANCELLED" },
     });
+    // Phase 4: release every seat hold — SeatReservation rows are
+    // deleted (the audit trail of the hold lives in the booking's
+    // history, and deleting is what makes the seat reservable again)
+    // and the travellers' seat labels are cleared.
+    await tx.seatReservation.deleteMany({ where: { bookingId: booking.id } });
+    await tx.bookingPassenger.updateMany({
+      where: { bookingId: booking.id },
+      data: { seat: null },
+    });
     // Cancel rule (Phase 3): cancelling a CHECKED_IN booking cancels its
     // check-in in the same action — the assigned seat is released and the
     // check-in timestamp cleared, so no separate "undo check-in" step is
@@ -484,21 +720,24 @@ app.post("/api/bookings/:reference/cancel", async (req: Request, res: Response) 
     });
   });
 
-  return res.json(bookingJson(updated));
+  return res.json(bookingJson(await bookingWithClasses(updated)));
 });
 
 // ---------------------------------------------------------------------------
-// Online check-in (Phase 3). Window: for this demo build, check-in is open
-// from booking until departure (stated in the UI) — a production build
-// would open 24–48h before departure. One seat is assigned per booking
-// (the booking's named passenger), deterministically and unique per flight
-// among checked-in bookings.
+// Online check-in (Phase 3, extended in Phase 4). Window: for this demo
+// build, check-in is open from booking until departure (stated in the
+// UI) — a production build would open 24–48h before departure.
+//
+// Phase 4 seat behaviour: travellers who selected seats at booking keep
+// them — check-in uses the booked seats and the booking-level seat on
+// the boarding pass is the lead seated traveller's booked seat.
+// Travellers without a seat are assigned one inside their booked cabin
+// class (deterministic walk over the class zone, skipping every held
+// seat), and the assignment is recorded as a SeatReservation so the
+// seat map stays truthful. Bookings with no traveller rows at all
+// (created before Phase 4) keep the original whole-cabin assignment.
+// Per-passenger check-in and boarding passes remain Phase 5.
 // ---------------------------------------------------------------------------
-
-function seatLabel(index: number): string {
-  const row = Math.floor(index / 6) + 1;
-  return `${row}${"ABCDEF"[index % 6]}`;
-}
 
 function hashCode(s: string): number {
   let h = 0;
@@ -522,35 +761,309 @@ app.post("/api/bookings/:reference/check-in", async (req: Request, res: Response
     return error(res, 409, "FLIGHT_DEPARTED", "This flight has already departed; check-in is closed.");
   }
 
-  // Pick a seat: start from a reference-derived offset in the cabin and
-  // walk forward until a seat not held by another checked-in booking on
-  // this flight is found.
-  const taken = new Set(
-    (
-      await prisma.booking.findMany({
-        where: { flightId: booking.flightId, status: "CHECKED_IN", seat: { not: null } },
-        select: { seat: true },
-      })
-    ).map((b) => b.seat as string),
-  );
-  const capacity = booking.flight.totalSeats;
-  const start = hashCode(booking.reference) % capacity;
-  let seat: string | null = null;
-  for (let i = 0; i < capacity; i++) {
-    const candidate = seatLabel((start + i) % capacity);
-    if (!taken.has(candidate)) {
-      seat = candidate;
-      break;
-    }
-  }
-  if (!seat) return error(res, 409, "NO_SEATS_AVAILABLE", "No seats remain for check-in on this flight.");
+  const taken = await takenSeats(booking.flightId);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const travellers: any[] = booking.passengers ?? [];
 
-  const updated = await prisma.booking.update({
-    where: { id: booking.id },
-    data: { status: "CHECKED_IN", seat, checkedInAt: new Date() },
+  if (travellers.length === 0) {
+    // Legacy booking (no traveller rows): original Phase 3 behaviour —
+    // one seat for the booking, walked over the whole cabin from a
+    // reference-derived offset, skipping every held seat.
+    const capacity = booking.flight.totalSeats;
+    const start = hashCode(booking.reference) % capacity;
+    let seat: string | null = null;
+    for (let i = 0; i < capacity; i++) {
+      const candidate = seatLabel((start + i) % capacity);
+      if (!taken.has(candidate)) {
+        seat = candidate;
+        break;
+      }
+    }
+    if (!seat) return error(res, 409, "NO_SEATS_AVAILABLE", "No seats remain for check-in on this flight.");
+    const updated = await prisma.booking.update({
+      where: { id: booking.id },
+      data: { status: "CHECKED_IN", seat, checkedInAt: new Date() },
+      include: bookingInclude,
+    });
+    return res.json(bookingJson(await bookingWithClasses(updated)));
+  }
+
+  // Phase 4 bookings: every seated traveller ends check-in with a seat.
+  // Booked seats are already held by this booking's own reservations
+  // (they are in `taken` because they belong to this booking — that is
+  // correct, they are ours). Unseated travellers are assigned within
+  // the booking's class zone.
+  const fareClass = isFareClass(booking.fareClass) ? booking.fareClass : "ECONOMY";
+  const range = classSeatRange(booking.flight.totalSeats, fareClass);
+  const zoneSize = Math.max(range.end - range.start, 1);
+  const used = new Set(taken);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const assignments: { passengerId: string; seat: string }[] = [];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const seated = travellers.filter((p: any) => p.type !== "INFANT");
+  for (const p of seated) {
+    if (p.seat) {
+      used.add(p.seat);
+      continue;
+    }
+    const start = range.start + (hashCode(`${booking.reference}:${p.id}`) % zoneSize);
+    let seat: string | null = null;
+    for (let i = 0; i < zoneSize; i++) {
+      const idx = range.start + ((start - range.start + i) % zoneSize);
+      const candidate = seatLabel(idx);
+      if (!used.has(candidate)) {
+        seat = candidate;
+        break;
+      }
+    }
+    if (!seat) {
+      return error(res, 409, "NO_SEATS_AVAILABLE", `No seats remain in the ${fareClass} cabin for check-in on this flight.`);
+    }
+    used.add(seat);
+    assignments.push({ passengerId: p.id, seat });
+  }
+
+  const leadSeat =
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    seated.find((p: any) => p.seat)?.seat ?? assignments[0]?.seat ?? null;
+
+  const updated = await prisma.$transaction(async (tx) => {
+    for (const a of assignments) {
+      await tx.bookingPassenger.update({ where: { id: a.passengerId }, data: { seat: a.seat } });
+      await tx.seatReservation.create({
+        data: { flightId: booking.flightId, seat: a.seat, bookingId: booking.id, bookingPassengerId: a.passengerId },
+      });
+    }
+    return tx.booking.update({
+      where: { id: booking.id },
+      data: { status: "CHECKED_IN", seat: leadSeat, checkedInAt: new Date() },
+      include: bookingInclude,
+    });
+  }).catch((e: Error & { code?: string }) => {
+    if (e.code === "P2002") return null; // a concurrent check-in took a seat first
+    throw e;
+  });
+  if (!updated) return error(res, 409, "SEAT_TAKEN", "A seat was just taken by another check-in. Please try again.");
+  return res.json(bookingJson(await bookingWithClasses(updated)));
+});
+
+// ---------------------------------------------------------------------------
+// Booking modification (Phase 4, Module C). Moves a CONFIRMED booking
+// to a different flight and/or fare class: the old flight's seats and
+// seat holds are released, the new flight is decremented, and every
+// traveller is re-priced at the new flight/class fares. The response
+// carries the fare difference — with the payment STUB no money moves
+// in either direction (nothing was ever collected), so the difference
+// is informational until the Phase 6 gateway exists. Checked-in
+// bookings cannot be modified (there is no undo-check-in; cancel and
+// rebook instead). Seat holds do not transfer: travellers re-pick via
+// the optional seatAssignments array (aligned with the seated
+// travellers, in booking order) or are assigned at check-in.
+// The change is audit-logged.
+// ---------------------------------------------------------------------------
+
+app.post("/api/bookings/:reference/modify", optionalAuth, async (req: Request, res: Response) => {
+  const booking = await prisma.booking.findUnique({
+    where: { reference: req.params.reference },
     include: bookingInclude,
   });
-  return res.json(bookingJson(updated));
+  if (!booking) return error(res, 404, "BOOKING_NOT_FOUND", "No booking exists with that reference.");
+  if (booking.status === "CHECKED_IN") {
+    return error(res, 409, "NOT_MODIFIABLE", "A checked-in booking cannot be modified. Cancel it and make a new booking instead.");
+  }
+  if (booking.status !== "CONFIRMED") {
+    return error(res, 409, "NOT_MODIFIABLE", `A ${booking.status.toLowerCase()} booking cannot be modified.`);
+  }
+
+  const { flightId, seatAssignments, allowDuplicate } = req.body ?? {};
+  if (!flightId || typeof flightId !== "string") {
+    return error(res, 400, "VALIDATION_ERROR", "flightId (the new flight) is required.");
+  }
+  const targetClass: FareClass = req.body?.fareClass ?? booking.fareClass;
+  if (!isFareClass(targetClass)) {
+    return error(res, 400, "VALIDATION_ERROR", `fareClass must be one of: ${FARE_CLASSES.join(", ")}.`);
+  }
+  const newFlight = await prisma.flight.findUnique({ where: { id: flightId } });
+  if (!newFlight) return error(res, 404, "FLIGHT_NOT_FOUND", "No flight exists with that id.");
+  if (newFlight.status === "CANCELLED") return error(res, 409, "FLIGHT_NOT_BOOKABLE", "This flight is cancelled and cannot be booked.");
+  if (newFlight.departureAt.getTime() <= Date.now()) {
+    return error(res, 409, "FLIGHT_DEPARTED", "This flight has already departed and cannot be booked.");
+  }
+  const sameFlight = newFlight.id === booking.flightId;
+  if (sameFlight && targetClass === booking.fareClass) {
+    return error(res, 400, "NO_CHANGE", "The booking is already on that flight in that class — nothing to change.");
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const travellers: any[] = booking.passengers ?? [];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const seatedTravellers: any[] = travellers.filter((p: any) => p.type !== "INFANT");
+  // Legacy-shape bookings carry one lead row for several seats; pricing
+  // then follows the legacy rule (seats × adult fare). Normal bookings
+  // price per traveller type.
+  const legacyShape = seatedTravellers.length !== booking.seats;
+  const pricingTypes: ("ADULT" | "CHILD" | "INFANT")[] = legacyShape
+    ? Array.from({ length: booking.seats }, () => "ADULT" as const)
+    : // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      travellers.map((p: any) => p.type);
+
+  // Optional seat re-selection on the new flight.
+  let newSeats: (string | null)[] = seatedTravellers.map(() => null);
+  if (seatAssignments !== undefined) {
+    if (!Array.isArray(seatAssignments) || seatAssignments.length !== seatedTravellers.length) {
+      return error(res, 400, "VALIDATION_ERROR", `seatAssignments must be an array with one entry per seated passenger (${seatedTravellers.length}).`);
+    }
+    const seen = new Set<string>();
+    newSeats = [];
+    for (const raw of seatAssignments) {
+      if (raw === null || raw === undefined) {
+        newSeats.push(null);
+        continue;
+      }
+      const label = normalizeSeatLabel(raw);
+      const idx = label ? seatIndex(label) : null;
+      if (!label || idx === null) return error(res, 400, "VALIDATION_ERROR", `Seat ${String(raw)} is not a valid seat label.`);
+      if (idx >= newFlight.totalSeats) {
+        return error(res, 400, "VALIDATION_ERROR", `Seat ${label} does not exist on the new flight.`);
+      }
+      const range = classSeatRange(newFlight.totalSeats, targetClass);
+      if (idx < range.start || idx >= range.end) {
+        return error(res, 400, "VALIDATION_ERROR", `Seat ${label} is not in the ${targetClass} cabin.`);
+      }
+      if (seen.has(label)) return error(res, 400, "VALIDATION_ERROR", `Seat ${label} was selected more than once.`);
+      seen.add(label);
+      newSeats.push(label);
+    }
+    const wanted = newSeats.filter((s): s is string => Boolean(s));
+    if (wanted.length > 0) {
+      const taken = await takenSeats(newFlight.id);
+      const clash = wanted.find((s) => taken.has(s));
+      if (clash) return error(res, 409, "SEAT_TAKEN", `Seat ${clash} is already taken on the new flight. Please pick another seat.`);
+    }
+  }
+
+  // Availability on the target: when the flight is unchanged the
+  // booking's own seats are already held, so they are added back.
+  const effectiveAvailable = newFlight.availableSeats + (sameFlight ? booking.seats : 0);
+  if (effectiveAvailable < booking.seats) {
+    return error(res, 409, "INSUFFICIENT_SEATS", "The new flight does not have enough available seats.");
+  }
+  const soldTarget = await classSoldMap(newFlight.id);
+  const ownInTarget = sameFlight && booking.fareClass === targetClass ? booking.seats : 0;
+  if (classCapacities(newFlight.totalSeats)[targetClass] - (soldTarget[targetClass] - ownInTarget) < booking.seats) {
+    return error(res, 409, "CLASS_UNAVAILABLE", `The ${targetClass} cabin does not have enough seats left on the new flight.`);
+  }
+
+  if (!allowDuplicate) {
+    const dup = await findDuplicateBooking({
+      flightId: newFlight.id,
+      bookerEmail: booking.user.email,
+      travellers: travellers.length > 0 ? travellers : [{ firstName: booking.user.firstName, lastName: booking.user.lastName }],
+      excludeBookingId: booking.id,
+    });
+    if (dup) return duplicateError(res, dup.reference);
+  }
+
+  const oldTotal = booking.totalAmount;
+  const newTotal = Math.round(
+    pricingTypes.reduce((s, t) => s + fareFor(newFlight.price, targetClass, t), 0) * 100,
+  ) / 100;
+
+  let failure: string | null = null;
+  const updated = await prisma.$transaction(async (tx) => {
+    if (!sameFlight) {
+      const freshNew = await tx.flight.findUnique({ where: { id: newFlight.id } });
+      if (!freshNew || freshNew.availableSeats < booking.seats) throw new Error("INSUFFICIENT_SEATS");
+      await tx.flight.update({ where: { id: booking.flightId }, data: { availableSeats: { increment: booking.seats } } });
+      await tx.flight.update({ where: { id: newFlight.id }, data: { availableSeats: { decrement: booking.seats } } });
+    }
+    // Release old holds; create the new ones (if seats were re-picked).
+    await tx.seatReservation.deleteMany({ where: { bookingId: booking.id } });
+    for (let i = 0; i < seatedTravellers.length; i++) {
+      const p = seatedTravellers[i];
+      const seat = newSeats[i] ?? null;
+      await tx.bookingPassenger.update({
+        where: { id: p.id },
+        data: {
+          seat,
+          fareClass: targetClass,
+          fareAmount: legacyShape ? newTotal : fareFor(newFlight.price, targetClass, p.type),
+        },
+      });
+      if (seat) {
+        await tx.seatReservation.create({
+          data: { flightId: newFlight.id, seat, bookingId: booking.id, bookingPassengerId: p.id },
+        });
+      }
+    }
+    // Infants keep no seat but their fare snapshot follows the change.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    for (const p of travellers.filter((t: any) => t.type === "INFANT")) {
+      await tx.bookingPassenger.update({
+        where: { id: p.id },
+        data: { fareClass: targetClass, fareAmount: fareFor(newFlight.price, targetClass, "INFANT") },
+      });
+    }
+    // The payment stub follows the new total (still PENDING, still
+    // collected: false — no money moves in this build).
+    await tx.payment.updateMany({
+      where: { bookingId: booking.id, status: "PENDING" },
+      data: { amount: newTotal, currency: newFlight.currency },
+    });
+    return tx.booking.update({
+      where: { id: booking.id },
+      data: {
+        flightId: newFlight.id,
+        fareClass: targetClass,
+        totalAmount: newTotal,
+        currency: newFlight.currency,
+        seat: null, // booking-level check-in seat mirror no longer applies
+      },
+      include: bookingInclude,
+    });
+  }).catch((e: Error & { code?: string }) => {
+    if (e.message === "INSUFFICIENT_SEATS") { failure = "INSUFFICIENT_SEATS"; return null; }
+    if (e.code === "P2002") { failure = "SEAT_TAKEN"; return null; }
+    throw e;
+  });
+  if (!updated) {
+    if (failure === "SEAT_TAKEN") {
+      return error(res, 409, "SEAT_TAKEN", "One of the selected seats has just been taken on the new flight. Please pick another seat.");
+    }
+    return error(res, 409, "INSUFFICIENT_SEATS", "The new flight does not have enough available seats.");
+  }
+
+  const fareDifference = Math.round((newTotal - oldTotal) * 100) / 100;
+  await recordAudit({
+    actor: req.authUser?.id ?? booking.userId,
+    actorRole: req.authUser?.role ?? "PASSENGER",
+    action: "bookings.modify",
+    entity: "Booking",
+    entityId: booking.id,
+    metadata: {
+      reference: booking.reference,
+      fromFlightId: booking.flightId,
+      toFlightId: newFlight.id,
+      fareClass: targetClass,
+      previousTotal: oldTotal,
+      newTotal,
+      fareDifference,
+    },
+  });
+
+  return res.json({
+    ...bookingJson(await bookingWithClasses(updated)),
+    modification: {
+      previousFlightId: booking.flightId,
+      previousTotal: money(oldTotal),
+      fareDifference: money(fareDifference),
+      seatsReleased: true,
+      // Payments are a stub: the difference is what WOULD be payable
+      // (positive) or refundable (negative) once a real gateway exists;
+      // nothing is charged or refunded by this build.
+      paymentNote: "Payment is a stub in this build — the fare difference is recorded but no money is charged or refunded.",
+    },
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -642,6 +1155,10 @@ app.get("/api/admin/flights", requireAdminOrPermission("admin:dashboard"), async
     orderBy: { departureAt: "asc" },
     include: { _count: { select: { bookings: true } }, aircraft: true },
   });
+  // Phase 4: the admin list carries the same fare-class data as search.
+  const classMap = await fareClassesForFlights(flights, money);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  for (const f of flights) (f as any).__fareClasses = classMap.get(f.id) ?? null;
   return res.json({
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     flights: flights.map((f: any) => ({
@@ -1273,7 +1790,7 @@ app.get("/api/admin/bookings", requireAdminOrPermission("admin:dashboard"), asyn
     take: limit,
     include: bookingInclude,
   });
-  return res.json({ bookings: bookings.map(bookingJson) });
+  return res.json({ bookings: (await bookingsWithClasses(bookings)).map(bookingJson) });
 });
 
 // ---------------------------------------------------------------------------
@@ -1354,7 +1871,7 @@ app.get("/api/admin/passengers/:id/bookings", requireAdminOrPermission("passenge
       hasAccount: Boolean(passenger.passwordHash),
       createdAt: passenger.createdAt.toISOString(),
     },
-    bookings: bookings.map(bookingJson),
+    bookings: (await bookingsWithClasses(bookings)).map(bookingJson),
   });
 });
 

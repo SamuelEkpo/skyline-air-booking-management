@@ -103,6 +103,8 @@ const ROUTE_DISTANCE_KM: Record<string, number> = {
 };
 
 async function main() {
+  await prisma.seatReservation.deleteMany();
+  await prisma.bookingPassenger.deleteMany();
   await prisma.booking.deleteMany();
   await prisma.payment.deleteMany();
   await prisma.crewAssignment.deleteMany();
@@ -249,36 +251,87 @@ async function main() {
     return f;
   }
 
-  const samples: { flight: ReturnType<typeof pick>; user: number; seats: number; status: string; ref: string }[] = [
+  // Phase 4: samples carry a fare class (multipliers mirror
+  // backend/src/reservations.ts FARE_CLASS_MULTIPLIERS) and named
+  // travellers (BookingPassenger rows). Companion names are invented
+  // sample travellers, like everything else in this seed.
+  const CLASS_MULTIPLIER: Record<string, number> = { ECONOMY: 1, PREMIUM_ECONOMY: 1.4, BUSINESS: 2.2, FIRST: 3.5 };
+  const COMPANIONS = [
+    { firstName: "Mariam", lastName: "Sule" },
+    { firstName: "Peter", lastName: "Obi" },
+    { firstName: "Grace", lastName: "Danladi" },
+    { firstName: "Yusuf", lastName: "Aliyu" },
+  ];
+  let companionSeq = 0;
+
+  const samples: { flight: ReturnType<typeof pick>; user: number; seats: number; status: string; ref: string; fareClass?: string }[] = [
     { flight: pick("LOS", "ABV", 7, 6), user: 0, seats: 2, status: "CONFIRMED", ref: "SKY-DEMO01" },
     { flight: pick("LOS", "ABV", 7, 10), user: 1, seats: 1, status: "CONFIRMED", ref: "SKY-DEMO02" },
     { flight: pick("LOS", "ABV", 3, 13), user: 2, seats: 3, status: "CONFIRMED", ref: "SKY-DEMO03" },
     { flight: pick("ABV", "LOS", 9, 11), user: 0, seats: 2, status: "CONFIRMED", ref: "SKY-DEMO04" },
     { flight: pick("LOS", "PHC", 5, 9), user: 3, seats: 1, status: "CONFIRMED", ref: "SKY-DEMO05" },
     { flight: pick("LOS", "ACC", 4, 9), user: 5, seats: 2, status: "CONFIRMED", ref: "SKY-DEMO06" },
-    { flight: pick("LOS", "LHR", 5, 23), user: 6, seats: 2, status: "CONFIRMED", ref: "SKY-DEMO07" },
+    { flight: pick("LOS", "LHR", 5, 23), user: 6, seats: 2, status: "CONFIRMED", ref: "SKY-DEMO07", fareClass: "BUSINESS" },
     { flight: pick("LOS", "KAN", 6, 8), user: 7, seats: 1, status: "CONFIRMED", ref: "SKY-DEMO08" },
     { flight: pick("LOS", "ABV", 2, 18), user: 4, seats: 1, status: "CANCELLED", ref: "SKY-DEMO09" },
     { flight: pick("ABV", "KAN", 8, 7), user: 2, seats: 2, status: "PENDING", ref: "SKY-DEMO10" },
   ];
 
   for (const s of samples) {
+    const fareClass = s.fareClass ?? "ECONOMY";
+    const adultFare = Math.round(s.flight.price * (CLASS_MULTIPLIER[fareClass] ?? 1) * 100) / 100;
     const booking = await prisma.booking.create({
       data: {
         reference: s.ref,
         userId: users[s.user].id,
         flightId: s.flight.id,
         seats: s.seats,
-        totalAmount: s.flight.price * s.seats,
+        totalAmount: adultFare * s.seats,
         currency: s.flight.currency,
         status: s.status,
+        fareClass,
       },
     });
+    // Travellers: the lead is the booking's user; extra seats get
+    // sample companions. DEMO01's travellers hold picked seats (with
+    // SeatReservations) to demonstrate booking-time seat selection —
+    // seats 9D/9E sit in the ECONOMY zone of a 160-seat cabin
+    // (layout in backend/src/reservations.ts).
+    const lead = users[s.user];
+    const travellerRows: { firstName: string; lastName: string; seat: string | null }[] = [
+      { firstName: lead.firstName, lastName: lead.lastName, seat: null },
+    ];
+    for (let i = 1; i < s.seats; i++) {
+      const c = COMPANIONS[companionSeq++ % COMPANIONS.length];
+      travellerRows.push({ firstName: c.firstName, lastName: c.lastName, seat: null });
+    }
+    if (s.ref === "SKY-DEMO01") {
+      travellerRows[0].seat = "9D";
+      if (travellerRows[1]) travellerRows[1].seat = "9E";
+    }
+    for (const t of travellerRows) {
+      const bp = await prisma.bookingPassenger.create({
+        data: {
+          bookingId: booking.id,
+          firstName: t.firstName,
+          lastName: t.lastName,
+          type: "ADULT",
+          fareClass,
+          fareAmount: adultFare,
+          seat: s.status === "CANCELLED" ? null : t.seat,
+        },
+      });
+      if (t.seat && s.status !== "CANCELLED") {
+        await prisma.seatReservation.create({
+          data: { flightId: s.flight.id, seat: t.seat, bookingId: booking.id, bookingPassengerId: bp.id },
+        });
+      }
+    }
     // Payment STUB record — no provider, no money collected (see app.ts).
     await prisma.payment.create({
       data: {
         bookingId: booking.id,
-        amount: s.flight.price * s.seats,
+        amount: adultFare * s.seats,
         currency: s.flight.currency,
         status: s.status === "CANCELLED" ? "CANCELLED" : "PENDING",
         provider: "STUB",

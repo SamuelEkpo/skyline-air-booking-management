@@ -200,6 +200,7 @@ model Flight {
 
   bookings Booking[]
   crewAssignments CrewAssignment[]
+  seatReservations SeatReservation[]
 
   @@index([aircraftId])
 
@@ -214,24 +215,86 @@ model Booking {
   reference   String   @unique // SKY-XXXXXX
   userId      String
   flightId    String
-  seats       Int
+  seats       Int // seated travellers (adults + children); infants travel on a lap and hold no seat
   totalAmount Float // design: Decimal(10,2) on PostgreSQL
   currency    String
   status      String   @default("PENDING") // design enum BookingStatus: PENDING | CONFIRMED | CANCELLED | CHECKED_IN
+  // Phase 4: the cabin/fare class the whole booking was made in
+  // (src/reservations.ts FARE_CLASSES). Class inventory is accounted
+  // from Booking rows (fareClass + seats), so legacy bookings made
+  // before Phase 4 — which default to ECONOMY — count correctly.
+  fareClass   String   @default("ECONOMY") // ECONOMY | PREMIUM_ECONOMY | BUSINESS | FIRST
   // Phase 3: online check-in. Seat label (e.g. "14A") assigned at check-in,
   // unique per flight among checked-in bookings; cleared on cancellation.
+  // Phase 4: mirrors the lead traveller's booked seat when seats were
+  // selected at booking time (see BookingPassenger.seat).
   seat        String?
   checkedInAt DateTime?
 
   user     User      @relation(fields: [userId], references: [id])
   flight   Flight    @relation(fields: [flightId], references: [id])
   payments Payment[]
+  passengers BookingPassenger[]
+  seatReservations SeatReservation[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([userId])
   @@index([flightId])
+}
+
+// Phase 4 — the named travellers on a booking (roadmap §3: the key
+// Phase 4 schema change). One row per traveller, including lap infants.
+// The booking's lead passenger (Booking.userId) is the booker/contact
+// and normally also appears here as the first ADULT row; bookings made
+// through the legacy request shape (no travellers list) get a single
+// ADULT row for the lead with the whole booking fare attributed to it,
+// because the legacy shape carries no other traveller names and none
+// may be fabricated. fareAmount is the per-traveller fare snapshot
+// (class fare × the type multiplier in src/reservations.ts); the rows
+// of a booking sum to Booking.totalAmount.
+model BookingPassenger {
+  id         String @id @default(uuid())
+  bookingId  String
+  firstName  String
+  lastName   String
+  type       String // ADULT | CHILD | INFANT (src/reservations.ts PASSENGER_TYPES)
+  fareClass  String // the booking's fare class, copied for per-passenger ticketing (Phase 5)
+  fareAmount Float // design: Decimal(10,2) on PostgreSQL
+  seat       String? // seat label chosen at booking or assigned at check-in; null for infants and for travellers who have not picked/assigned a seat yet
+
+  booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  seatReservation SeatReservation?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([bookingId])
+}
+
+// Phase 4 — a seat held on a flight for one traveller (roadmap §3:
+// the transaction-safe way to do booking-time seat selection). The
+// @@unique([flightId, seat]) constraint is the integrity guarantee:
+// two bookings can never hold the same seat on the same flight, even
+// under concurrent requests. Rows are DELETED when the hold is
+// released (cancellation, modification, seat change) — the audit log
+// keeps the history — so a released seat can be reserved again.
+model SeatReservation {
+  id                 String @id @default(uuid())
+  flightId           String
+  seat               String // seat label, e.g. "14A"
+  bookingId          String
+  bookingPassengerId String @unique
+
+  flight           Flight           @relation(fields: [flightId], references: [id], onDelete: Cascade)
+  booking          Booking          @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  bookingPassenger BookingPassenger @relation(fields: [bookingPassengerId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@unique([flightId, seat])
+  @@index([bookingId])
 }
 
 // Phase 2 — administrative audit log (spec §5/§7, roadmap §3).

@@ -14,6 +14,8 @@ function dateStr(daysFromNow: number): string {
 
 beforeEach(async () => {
   await prisma.payment.deleteMany(); // payments reference bookings (FK)
+  await prisma.seatReservation.deleteMany();
+  await prisma.bookingPassenger.deleteMany();
   await prisma.booking.deleteMany();
   await prisma.user.deleteMany();
   await prisma.flight.updateMany({ data: { availableSeats: 120 } });

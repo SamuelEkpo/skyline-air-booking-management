@@ -14,6 +14,8 @@ import { ADMIN_API_KEY, hashPassword, issueToken, userJson } from "../src/auth";
 
 beforeEach(async () => {
   await prisma.payment.deleteMany();
+  await prisma.seatReservation.deleteMany();
+  await prisma.bookingPassenger.deleteMany();
   await prisma.booking.deleteMany();
   await prisma.auditLog.deleteMany();
   await prisma.employee.deleteMany();
@@ -23,6 +25,8 @@ beforeEach(async () => {
 
 afterAll(async () => {
   await prisma.payment.deleteMany();
+  await prisma.seatReservation.deleteMany();
+  await prisma.bookingPassenger.deleteMany();
   await prisma.booking.deleteMany();
   await prisma.auditLog.deleteMany();
   await prisma.employee.deleteMany();

@@ -10,6 +10,8 @@ import { prisma } from "../src/prisma";
 
 beforeEach(async () => {
   await prisma.payment.deleteMany();
+  await prisma.seatReservation.deleteMany();
+  await prisma.bookingPassenger.deleteMany();
   await prisma.booking.deleteMany();
   await prisma.auditLog.deleteMany();
   await prisma.user.deleteMany();
@@ -61,7 +63,10 @@ describe("login rate limiting", () => {
 });
 
 describe("booking creation rate limiting", () => {
-  it("returns 429 after the booking-creation limit is exceeded", async () => {
+  // 31 sequential booking creations; Phase 4 made creation do more
+  // work (class inventory, duplicate detection), so the loop needs
+  // more than the default 5s test timeout. The assertion is unchanged.
+  it("returns 429 after the booking-creation limit is exceeded", { timeout: 60000 }, async () => {
     const search = await request(app)
       .get("/api/flights/search")
       .query({ origin: "LOS", destination: "ABV", date: dateStr(7) });

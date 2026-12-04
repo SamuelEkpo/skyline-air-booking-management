@@ -159,18 +159,51 @@ export const ROUTES: RouteDoc[] = [
     responses: { "200": json(ref("Flight")), "404": errorResponse("Flight not found") },
   },
   {
+    method: "get", path: "/api/flights/{id}/seats", tag: "Flights",
+    summary: "Seat map for a flight (Phase 4): every seat with its cabin class and AVAILABLE/TAKEN status, the fare classes, and the fare policy verbatim (class multipliers, child/infant pricing, cabin layout shares)",
+    parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+    responses: {
+      "200": json({
+        type: "object",
+        properties: {
+          flightId: { type: "string" }, flightNumber: { type: "string" },
+          totalSeats: { type: "integer" }, seatsPerRow: { type: "integer" },
+          fareClasses: { type: "array", items: ref("FareClassInfo") },
+          policy: { type: "object" },
+          seats: { type: "array", items: ref("SeatMapEntry") },
+        },
+      }),
+      "404": errorResponse("Flight not found"),
+    },
+  },
+  {
     method: "post", path: "/api/bookings", tag: "Bookings",
-    summary: "Create a booking (guest or signed-in; payment is a stub record — no money is collected). Rate-limited.",
+    summary: "Create a booking (guest or signed-in; payment is a stub record — no money is collected). Rate-limited. Phase 4: pass passengers[] (named travellers with ADULT/CHILD/INFANT types and optional seat picks) and fareClass; the legacy { seats } shape still works (ECONOMY, lead passenger only). Duplicate booker+traveller+flight bookings are rejected with DUPLICATE_BOOKING unless allowDuplicate is true.",
     security: [{ bearerAuth: [] }, {}],
     requestBody: body({
       type: "object",
-      required: ["flightId", "seats"],
+      required: ["flightId"],
       properties: {
         flightId: { type: "string" },
-        seats: { type: "integer", minimum: 1 },
+        fareClass: { type: "string", enum: ["ECONOMY", "PREMIUM_ECONOMY", "BUSINESS", "FIRST"], default: "ECONOMY" },
+        seats: { type: "integer", minimum: 1, description: "Legacy shape only: number of seats when passengers[] is not given." },
+        passengers: {
+          type: "array",
+          description: "Named travellers. At least one ADULT; at most one INFANT per adult; infants hold no seat. seat is an optional seat label inside the booked cabin class.",
+          items: {
+            type: "object",
+            required: ["firstName", "lastName", "type"],
+            properties: {
+              firstName: { type: "string" }, lastName: { type: "string" },
+              type: { type: "string", enum: ["ADULT", "CHILD", "INFANT"] },
+              seat: { type: "string", nullable: true },
+            },
+          },
+        },
+        allowDuplicate: { type: "boolean", description: "Confirm an intentional duplicate booking (see DUPLICATE_BOOKING)." },
         passenger: {
           type: "object",
-          description: "Required for guests; optional when signed in.",
+          description: "The booker/contact. Required for guests; optional when signed in.",
           properties: {
             firstName: { type: "string" }, lastName: { type: "string" },
             email: { type: "string", format: "email" }, phone: { type: "string" },
@@ -180,10 +213,45 @@ export const ROUTES: RouteDoc[] = [
     }),
     responses: {
       "201": json(ref("Booking"), "Created"),
-      "400": errorResponse("Validation error"),
+      "400": errorResponse("Validation error (including invalid seat, seat outside the booked cabin, infant without an adult, or too many infants)"),
       "404": errorResponse("Flight not found"),
-      "409": errorResponse("Flight not bookable or insufficient seats"),
+      "409": errorResponse("Flight not bookable, insufficient seats, cabin class sold out (CLASS_UNAVAILABLE), seat just taken (SEAT_TAKEN), or duplicate booking (DUPLICATE_BOOKING — the error body names the existing reference in duplicateOf)"),
       "429": errorResponse("Rate limited"),
+    },
+  },
+  {
+    method: "post", path: "/api/bookings/{reference}/modify", tag: "Bookings",
+    summary: "Modify a CONFIRMED booking (Phase 4): move it to another flight and/or fare class. Seats and seat holds on the old flight are released, travellers are re-priced at the new fares, the fare difference is returned (payment is a stub — no money moves), and the change is audit-logged. Checked-in bookings cannot be modified. Optional seatAssignments re-picks seats on the new flight (one entry per seated passenger, in booking order; null = assign at check-in).",
+    security: [{ bearerAuth: [] }, {}],
+    parameters: [{ name: "reference", in: "path", required: true, schema: { type: "string" } }],
+    requestBody: body({
+      type: "object",
+      required: ["flightId"],
+      properties: {
+        flightId: { type: "string" },
+        fareClass: { type: "string", enum: ["ECONOMY", "PREMIUM_ECONOMY", "BUSINESS", "FIRST"] },
+        seatAssignments: { type: "array", items: { type: "string", nullable: true } },
+        allowDuplicate: { type: "boolean" },
+      },
+    }),
+    responses: {
+      "200": json({
+        allOf: [ref("Booking")],
+        type: "object",
+        properties: {
+          modification: {
+            type: "object",
+            properties: {
+              previousFlightId: { type: "string" }, previousTotal: { type: "string" },
+              fareDifference: { type: "string" }, seatsReleased: { type: "boolean" },
+              paymentNote: { type: "string" },
+            },
+          },
+        },
+      }),
+      "400": errorResponse("Validation error or no change requested"),
+      "404": errorResponse("Booking or flight not found"),
+      "409": errorResponse("Booking not modifiable (checked in / cancelled), target flight not bookable/departed, insufficient seats, class sold out, seat taken, or duplicate booking"),
     },
   },
   {
@@ -199,7 +267,7 @@ export const ROUTES: RouteDoc[] = [
   },
   {
     method: "post", path: "/api/bookings/{reference}/check-in", tag: "Bookings",
-    summary: "Online check-in: assigns a unique seat and gate and returns boarding-pass data",
+    summary: "Online check-in: travellers keep seats selected at booking; unseated travellers are assigned a seat inside their booked cabin class. Returns boarding-pass data (lead traveller's seat).",
     parameters: [{ name: "reference", in: "path", required: true, schema: { type: "string" } }],
     responses: {
       "200": json(ref("Booking")),
@@ -562,11 +630,44 @@ const schemas = {
       origin: { type: "string" }, destination: { type: "string" },
       departureAt: { type: "string", format: "date-time" }, arrivalAt: { type: "string", format: "date-time" },
       durationMinutes: { type: "integer" },
-      price: { type: "string", description: "Decimal string, e.g. \"45000.00\"" },
+      price: { type: "string", description: "Decimal string, e.g. \"45000.00\" — the base (ECONOMY, adult) fare" },
       currency: { type: "string" }, aircraft: { type: "string" },
       aircraftId: { type: "string", nullable: true }, aircraftRegistration: { type: "string", nullable: true },
       routeId: { type: "string", nullable: true },
       totalSeats: { type: "integer" }, availableSeats: { type: "integer" }, status: { type: "string" },
+      fareClasses: {
+        nullable: true,
+        type: "array",
+        items: ref("FareClassInfo"),
+        description: "Phase 4: per-class adult fares and remaining class inventory. Present on search, flight detail, booking and admin-list responses; null where not computed.",
+      },
+    },
+  },
+  FareClassInfo: {
+    type: "object",
+    properties: {
+      fareClass: { type: "string", enum: ["ECONOMY", "PREMIUM_ECONOMY", "BUSINESS", "FIRST"] },
+      price: { type: "string", description: "Class fare for one ADULT, decimal string" },
+      capacity: { type: "integer", description: "Seats allocated to this class by the cabin layout policy" },
+      available: { type: "integer" },
+    },
+  },
+  SeatMapEntry: {
+    type: "object",
+    properties: {
+      seat: { type: "string", description: "Seat label, e.g. \"14A\"" },
+      fareClass: { type: "string", enum: ["ECONOMY", "PREMIUM_ECONOMY", "BUSINESS", "FIRST"] },
+      status: { type: "string", enum: ["AVAILABLE", "TAKEN"] },
+    },
+  },
+  BookingPassenger: {
+    type: "object",
+    properties: {
+      id: { type: "string" }, firstName: { type: "string" }, lastName: { type: "string" },
+      type: { type: "string", enum: ["ADULT", "CHILD", "INFANT"] },
+      fareClass: { type: "string", enum: ["ECONOMY", "PREMIUM_ECONOMY", "BUSINESS", "FIRST"] },
+      fareAmount: { type: "string", description: "This traveller's fare snapshot, decimal string" },
+      seat: { type: "string", nullable: true, description: "Seat label chosen at booking or assigned at check-in; null for infants and until assigned" },
     },
   },
   AdminFlight: {
@@ -581,7 +682,10 @@ const schemas = {
     properties: {
       reference: { type: "string", description: "SKY-XXXXXX" },
       status: { type: "string", enum: ["PENDING", "CONFIRMED", "CANCELLED", "CHECKED_IN"] },
-      seats: { type: "integer" }, totalAmount: { type: "string" }, currency: { type: "string" },
+      seats: { type: "integer", description: "Seated travellers (adults + children); infants hold no seat" },
+      fareClass: { type: "string", enum: ["ECONOMY", "PREMIUM_ECONOMY", "BUSINESS", "FIRST"] },
+      passengers: { type: "array", items: ref("BookingPassenger"), description: "Phase 4: the named travellers with per-traveller fares and seats" },
+      totalAmount: { type: "string" }, currency: { type: "string" },
       checkIn: {
         nullable: true,
         type: "object",
@@ -719,7 +823,7 @@ export function buildOpenApiSpec() {
     openapi: "3.0.3",
     info: {
       title: "Skyline Air API",
-      version: "0.4.0",
+      version: "0.5.0",
       description:
         "Skyline Air booking and administration API. Payments are a stub in this build (no money is collected). " +
         "Admin routes accept either the shared admin API key (x-admin-key header) or a staff bearer JWT whose role holds the route's permission (see src/rbac.ts).",

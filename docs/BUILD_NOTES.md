@@ -309,3 +309,84 @@ this branch, or the public dev defaults would protect production.
 - Payments remain the Phase 2 stub; nothing about money changed.
 - Before this branch is deployed: set real `JWT_SECRET` and
   `ADMIN_API_KEY` on the Render backend service.
+
+## Phase 4 — Reservation engine completion (2026-12-04, branch `phase4-reservations`)
+
+Implements roadmap §5 Phase 4 (Module C completion), in the roadmap's order:
+
+1. **BookingPassengers** — every booking now records its named travellers
+   (`BookingPassenger`: name, type ADULT/CHILD/INFANT, fare class, per-traveller
+   fare snapshot, seat). The booker/contact remains `Booking.userId` (the lead).
+   Bookings made through the legacy `{ flightId, seats, passenger }` shape keep
+   working unchanged and record a single ADULT lead row carrying the whole fare —
+   the legacy shape has no other traveller names and none are fabricated.
+2. **Cabin/fare classes** — ECONOMY / PREMIUM_ECONOMY / BUSINESS / FIRST on
+   flights and bookings. Class fares are multipliers of the flight's base fare;
+   class seat allocations derive deterministically from `totalSeats` by the
+   layout shares. Search, flight detail, booking and admin responses carry
+   `fareClasses` (adult fare, capacity, remaining per class); class inventory
+   is enforced transactionally (a cabin can sell out while the flight still
+   has seats — `CLASS_UNAVAILABLE`).
+3. **Seat selection at booking** — `GET /api/flights/:id/seats` returns the
+   full seat map (every seat, its class zone, AVAILABLE/TAKEN) plus the fare
+   policy verbatim. Picked seats become `SeatReservation` rows inside the
+   booking transaction; the `@@unique([flightId, seat])` constraint is the
+   concurrency guarantee (verified by a parallel-request test: exactly one
+   of two racers for the last FIRST seat succeeds). Holds are released on
+   cancellation and modification (rows deleted; history lives in the audit
+   log). Check-in keeps booked seats, assigns unseated travellers inside
+   their booked class, and mirrors the lead traveller's seat onto the
+   booking for the boarding pass, as before.
+4. **Booking modification** — `POST /api/bookings/:reference/modify` moves a
+   CONFIRMED booking to another flight and/or class: old seats/holds are
+   released, the new flight is decremented, travellers are re-priced, and
+   the response carries the fare difference. Checked-in bookings cannot be
+   modified (no undo-check-in exists; cancel and rebook). The change is
+   audit-logged (`bookings.modify`).
+5. **Duplicate-booking detection** — same booker (email) + same traveller
+   name + same flight with an active booking → `409 DUPLICATE_BOOKING`
+   naming the original reference; resubmitting with `allowDuplicate: true`
+   books anyway (the UI offers this as an explicit "Book anyway" step).
+
+### Fare policy (a commercial decision, in one place)
+
+The master spec names classes and passenger types but sets **no**
+percentages. The policy lives only in `backend/src/reservations.ts` and is
+exposed verbatim by the seat-map endpoint: class multipliers ECONOMY 1 /
+PREMIUM_ECONOMY 1.4 / BUSINESS 2.2 / FIRST 3.5; passenger types ADULT 1 /
+CHILD 0.75 / INFANT 0.10 (infants occupy no seat; max one infant per adult);
+cabin layout shares FIRST 4% / BUSINESS 12% / PREMIUM_ECONOMY 16% /
+ECONOMY remainder, zones front to back. Per-traveller fares are rounded to
+2dp and a booking's total is the sum of its travellers' fares.
+
+### Payments
+
+Unchanged and still a stub: every booking creates a `Payment` with
+provider STUB and the API reports `collected: false`. A modification's fare
+difference is recorded (and the stub amount updated) but no money is
+charged or refunded. Real gateway integration is Phase 6.
+
+### Tests & verification (this VM, 2026-12-04)
+
+- Backend: **106 tests passing** (87 pre-Phase-4 + 19 new in
+  `tests/phase4.test.ts`), including class pricing, multi-passenger type
+  pricing, class sold-out, seat taken/wrong-cabin, the concurrent
+  last-seat race, cancel/modify seat release, duplicate detection +
+  override, modification re-pricing + audit row, and the OpenAPI
+  inventory now pinning **36 paths** (added `/api/flights/{id}/seats`
+  and `/api/bookings/{reference}/modify`).
+- Backend `tsc` build, frontend typecheck and frontend production build
+  all pass.
+- Schema note: `BookingPassenger`/`SeatReservation` relations use
+  `onDelete: Cascade` from their booking (travellers and holds belong to
+  the booking); existing suites' cleanups also delete the new tables
+  before bookings.
+
+### Remaining Phase 4-adjacent limitations
+
+- Per-passenger check-in and per-passenger boarding passes are Phase 5
+  (check-in is still booking-level; the pass shows the lead seat).
+- Tickets/PDF remain Phase 5; refunds remain Phase 6 (cancellation only
+  voids the payment stub, as before).
+- Round-trip bookings made from the home page pick seats on the outbound
+  leg only; return-leg seats are assigned at check-in.

@@ -13,6 +13,7 @@ import {
   Employee,
   STAFF_ROLES,
   api,
+  fareClassLabel,
   fetchAirports,
   formatDate,
   formatMoney,
@@ -465,6 +466,8 @@ export default function AdminPage() {
                 <th>Reference</th>
                 <th>Passenger</th>
                 <th>Flight</th>
+                <th>Class</th>
+                <th>Travellers</th>
                 <th>Seats</th>
                 <th>Total</th>
                 <th>Payment</th>
@@ -486,6 +489,14 @@ export default function AdminPage() {
                     {b.flight.flightNumber} · {b.flight.origin} → {b.flight.destination}
                     <br />
                     <span style={{ color: "var(--muted)", fontSize: "0.8rem" }}>{formatDate(b.flight.departureAt)}</span>
+                  </td>
+                  <td>{fareClassLabel(b.fareClass)}</td>
+                  <td>
+                    {b.passengers && b.passengers.length > 0
+                      ? b.passengers
+                          .map((p) => `${p.firstName} ${p.lastName} (${p.type}${p.seat ? `, ${p.seat}` : ""})`)
+                          .join("; ")
+                      : "—"}
                   </td>
                   <td>{b.seats}</td>
                   <td>{formatMoney(b.totalAmount, b.currency)}</td>
@@ -768,6 +779,8 @@ export default function AdminPage() {
                       <th>Reference</th>
                       <th>Flight</th>
                       <th>Date</th>
+                      <th>Class</th>
+                      <th>Travellers</th>
                       <th>Seats</th>
                       <th>Total</th>
                       <th>Status</th>
@@ -783,6 +796,12 @@ export default function AdminPage() {
                           {b.flight.flightNumber} · {b.flight.origin} → {b.flight.destination}
                         </td>
                         <td>{formatDate(b.flight.departureAt)}</td>
+                        <td>{fareClassLabel(b.fareClass)}</td>
+                        <td>
+                          {b.passengers && b.passengers.length > 0
+                            ? b.passengers.map((p) => `${p.firstName} ${p.lastName} (${p.type})`).join("; ")
+                            : "—"}
+                        </td>
                         <td>{b.seats}</td>
                         <td>{formatMoney(b.totalAmount, b.currency)}</td>
                         <td>{statusBadge(b.status)}</td>

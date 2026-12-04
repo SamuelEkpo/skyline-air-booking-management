@@ -83,6 +83,67 @@ export const AIRCRAFT_STATUSES = [
 
 export const CREW_ROLES = ["CAPTAIN", "FIRST_OFFICER", "LEAD_CABIN_CREW", "CABIN_CREW"] as const;
 
+// Phase 4 (reservation engine) — fare classes, travellers, seat maps.
+// The fare policy values mirror backend/src/reservations.ts and are
+// used here only to *display* estimated totals while the passenger
+// fills the form; the server computes the authoritative fares and the
+// confirmation shows the server's numbers.
+export type FareClass = "ECONOMY" | "PREMIUM_ECONOMY" | "BUSINESS" | "FIRST";
+
+export const FARE_CLASSES: { value: FareClass; label: string }[] = [
+  { value: "ECONOMY", label: "Economy" },
+  { value: "PREMIUM_ECONOMY", label: "Premium Economy" },
+  { value: "BUSINESS", label: "Business" },
+  { value: "FIRST", label: "First" },
+];
+
+export function fareClassLabel(fareClass: string): string {
+  return FARE_CLASSES.find((c) => c.value === fareClass)?.label ?? fareClass;
+}
+
+export type FareClassInfo = {
+  fareClass: FareClass;
+  price: string; // class fare for one ADULT
+  capacity: number;
+  available: number;
+};
+
+export type PassengerType = "ADULT" | "CHILD" | "INFANT";
+
+export const PASSENGER_TYPES: { value: PassengerType; label: string }[] = [
+  { value: "ADULT", label: "Adult (12+)" },
+  { value: "CHILD", label: "Child (2–11)" },
+  { value: "INFANT", label: "Infant (under 2, on lap)" },
+];
+
+// Display-only mirrors of the server fare policy.
+export const PASSENGER_TYPE_MULTIPLIERS: Record<PassengerType, number> = {
+  ADULT: 1,
+  CHILD: 0.75,
+  INFANT: 0.1,
+};
+
+export type BookingPassenger = {
+  id: string;
+  firstName: string;
+  lastName: string;
+  type: PassengerType;
+  fareClass: FareClass;
+  fareAmount: string;
+  seat: string | null;
+};
+
+export type SeatMapEntry = { seat: string; fareClass: FareClass; status: "AVAILABLE" | "TAKEN" };
+
+export type SeatMap = {
+  flightId: string;
+  flightNumber: string;
+  totalSeats: number;
+  seatsPerRow: number;
+  fareClasses: FareClassInfo[];
+  seats: SeatMapEntry[];
+};
+
 export type Flight = {
   id: string;
   flightNumber: string;
@@ -101,12 +162,17 @@ export type Flight = {
   totalSeats: number;
   availableSeats: number;
   status: string;
+  // Phase 4: per-class fares + remaining class inventory (null where
+  // the server did not compute it).
+  fareClasses?: FareClassInfo[] | null;
 };
 
 export type Booking = {
   reference: string;
   status: string;
   seats: number;
+  fareClass: FareClass;
+  passengers: BookingPassenger[];
   totalAmount: string;
   currency: string;
   passenger: { firstName: string; lastName: string; email: string };
@@ -126,6 +192,14 @@ export type Booking = {
     boardingAt: string;
   } | null;
   createdAt: string;
+  // Phase 4: present only on the response of POST /bookings/:ref/modify.
+  modification?: {
+    previousFlightId: string;
+    previousTotal: string;
+    fareDifference: string;
+    seatsReleased: boolean;
+    paymentNote: string;
+  };
 };
 
 export type AuthUser = {
@@ -311,7 +385,16 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   });
   const data = await res.json().catch(() => null);
   if (!res.ok) {
-    throw new Error(data?.error?.message ?? `Request failed (${res.status})`);
+    // Carry the API error code (and duplicateOf, for DUPLICATE_BOOKING)
+    // on the thrown error so flows like the duplicate-booking override
+    // can react to the specific failure instead of parsing messages.
+    const err = new Error(data?.error?.message ?? `Request failed (${res.status})`) as Error & {
+      code?: string;
+      duplicateOf?: string;
+    };
+    err.code = data?.error?.code;
+    err.duplicateOf = data?.error?.duplicateOf;
+    throw err;
   }
   return data as T;
 }
