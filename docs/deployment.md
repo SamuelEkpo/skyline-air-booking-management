@@ -6,10 +6,13 @@ reference host is **Render** (the demo already runs there), but the
 backend is a plain Node process and the frontend a plain Next.js app —
 any host that runs Node 20+ and can reach a PostgreSQL database works.
 
-> **Status:** the phase branches (phase1…phase9) have NOT been merged
-> to `main` and nothing in this guide has been executed against a
-> production environment yet. Merging and deploying are Samuel's
-> go-live steps — see `docs/production-checklist.md` for the gates.
+> **Status (2026-12-04):** the phase branches (phase1…phase9) HAVE
+> been merged to `main` and `main` has been pushed to GitHub; the
+> full backend suite passes on the merged tree (181/181, PostgreSQL)
+> and the frontend typecheck + production build are clean. Nothing
+> in this guide has been executed against a production environment
+> yet — deployment itself remains Samuel's go-live step — see
+> `docs/production-checklist.md` for the gates.
 
 ## 1. Architecture at deploy time
 

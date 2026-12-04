@@ -61,7 +61,9 @@ in `docs/BUILD_NOTES.md` (Phase 9 section).
 
 1. **Merge the phase branches to `main`** in order
    (phase1…phase9-readiness) and deploy from `main`
-   (`docs/deployment.md`). Nothing is merged or deployed yet.
+   (`docs/deployment.md`). **Merge DONE 2026-12-04** — fast-forward
+   merge, pushed to GitHub, full suite green on the merged tree
+   (181/181). Deployment itself is still pending.
 2. **Production PostgreSQL hosting.** Recommendation (roadmap §6.2):
    Neon (persistent free tier, automated backups). Render Postgres
    and Supabase are workable alternatives. Provision it and set
