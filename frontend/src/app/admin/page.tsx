@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import {
   AdminFlight,
   AdminStats,
+  AuditLog,
   Booking,
   api,
   formatDate,
@@ -27,6 +28,7 @@ export default function AdminPage() {
   const [stats, setStats] = useState<AdminStats | null>(null);
   const [flights, setFlights] = useState<AdminFlight[]>([]);
   const [bookings, setBookings] = useState<Booking[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   // Phase 3: the dashboard sits behind the admin key. The key is kept in
@@ -53,6 +55,15 @@ export default function AdminPage() {
       setFlights(f.flights);
       setBookings(b.bookings);
       setLocked(false);
+      // Phase 2: the audit view rides along, but it is gated by its own
+      // permission (admin:audit) — if this credential may not read it,
+      // the section simply stays hidden instead of failing the dashboard.
+      try {
+        const a = await api<{ auditLogs: AuditLog[] }>("/api/admin/audit-logs?limit=25");
+        setAuditLogs(a.auditLogs);
+      } catch {
+        setAuditLogs([]);
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : "Could not load dashboard data.";
       if (message.toLowerCase().includes("admin key")) {
@@ -62,6 +73,7 @@ export default function AdminPage() {
         setStats(null);
         setFlights([]);
         setBookings([]);
+        setAuditLogs([]);
         setError("That admin key was not accepted. Please try again.");
       } else {
         setError(message);
@@ -87,6 +99,7 @@ export default function AdminPage() {
     setStats(null);
     setFlights([]);
     setBookings([]);
+    setAuditLogs([]);
     setLocked(true);
   }
 
@@ -306,6 +319,64 @@ export default function AdminPage() {
               ))}
             </tbody>
           </table>
+        </section>
+      )}
+
+      {auditLogs.length > 0 && (
+        <section className="table-wrap">
+          <h3>Audit log ({auditLogs.length})</h3>
+          <table className="data">
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Actor</th>
+                <th>Action</th>
+                <th>Entity</th>
+                <th>Details</th>
+              </tr>
+            </thead>
+            <tbody>
+              {auditLogs.map((l) => (
+                <tr key={l.id}>
+                  <td>
+                    {formatDate(l.createdAt)}
+                    <br />
+                    <span style={{ color: "var(--muted)", fontSize: "0.8rem" }}>{formatTime(l.createdAt)}</span>
+                  </td>
+                  <td>
+                    {l.actor === "admin-key" ? "Admin key" : l.actor}
+                    {l.actorRole && (
+                      <>
+                        <br />
+                        <span style={{ color: "var(--muted)", fontSize: "0.8rem" }}>{l.actorRole}</span>
+                      </>
+                    )}
+                  </td>
+                  <td>
+                    <code>{l.action}</code>
+                  </td>
+                  <td>
+                    {l.entity}
+                    {l.entityId && (
+                      <>
+                        <br />
+                        <span style={{ color: "var(--muted)", fontSize: "0.8rem" }}>{l.entityId}</span>
+                      </>
+                    )}
+                  </td>
+                  <td>
+                    <span style={{ color: "var(--muted)", fontSize: "0.85rem" }}>
+                      {l.metadata ? JSON.stringify(l.metadata) : "—"}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p style={{ padding: "0 1.2rem 0.8rem", color: "var(--muted)", fontSize: "0.88rem" }}>
+            Newest first. Permission-gated reads of passenger and staff data, and every staff-account
+            change, are recorded here (Phase 2 audit logging).
+          </p>
         </section>
       )}
 

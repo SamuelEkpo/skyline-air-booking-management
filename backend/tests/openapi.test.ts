@@ -1,0 +1,71 @@
+import { describe, it, expect } from "vitest";
+import request from "supertest";
+import { app } from "../src/app";
+
+// Phase 2 — OpenAPI (spec §9). The document is built in src/openapi.ts
+// and served at /openapi.json; this suite pins the full route inventory
+// so a route cannot ship undocumented, and checks the document carries
+// no secret values.
+
+const EXPECTED_PATHS: Record<string, string[]> = {
+  "/health": ["get"],
+  "/openapi.json": ["get"],
+  "/api/docs": ["get"],
+  "/api/airports": ["get"],
+  "/api/auth/register": ["post"],
+  "/api/auth/login": ["post"],
+  "/api/auth/me": ["get"],
+  "/api/auth/bookings": ["get"],
+  "/api/flights/search": ["get"],
+  "/api/flights/{id}": ["get"],
+  "/api/bookings": ["post"],
+  "/api/bookings/{reference}": ["get"],
+  "/api/bookings/{reference}/cancel": ["post"],
+  "/api/bookings/{reference}/check-in": ["post"],
+  "/api/admin/stats": ["get"],
+  "/api/admin/flights": ["get"],
+  "/api/admin/bookings": ["get"],
+  "/api/admin/passengers": ["get"],
+  "/api/admin/audit-logs": ["get"],
+  "/api/admin/employees": ["get", "post"],
+  "/api/admin/employees/{id}": ["get", "patch"],
+};
+
+describe("GET /openapi.json", () => {
+  it("serves a valid OpenAPI 3 document covering every route in the inventory", async () => {
+    const res = await request(app).get("/openapi.json");
+    expect(res.status).toBe(200);
+    expect(res.body.openapi).toMatch(/^3\./);
+    expect(res.body.info.title).toBe("Skyline Air API");
+
+    for (const [path, methods] of Object.entries(EXPECTED_PATHS)) {
+      expect(res.body.paths[path], path).toBeDefined();
+      for (const method of methods) {
+        expect(res.body.paths[path][method], `${method.toUpperCase()} ${path}`).toBeDefined();
+        expect(res.body.paths[path][method].summary).toBeTruthy();
+        expect(res.body.paths[path][method].responses).toBeDefined();
+      }
+    }
+    // No undocumented extras either: the served paths are exactly the inventory.
+    expect(Object.keys(res.body.paths).sort()).toEqual(Object.keys(EXPECTED_PATHS).sort());
+  });
+
+  it("documents both admin security schemes and never contains secret values", async () => {
+    const res = await request(app).get("/openapi.json");
+    expect(res.body.components.securitySchemes.bearerAuth.scheme).toBe("bearer");
+    expect(res.body.components.securitySchemes.adminKey.name).toBe("x-admin-key");
+    const text = JSON.stringify(res.body);
+    expect(text).not.toContain("skyline-admin-dev-key");
+    expect(text).not.toContain("skyline-dev-jwt-secret");
+  });
+});
+
+describe("GET /api/docs", () => {
+  it("serves an HTML landing page that links the JSON spec and lists operations", async () => {
+    const res = await request(app).get("/api/docs");
+    expect(res.status).toBe(200);
+    expect(res.headers["content-type"]).toContain("text/html");
+    expect(res.text).toContain("/openapi.json");
+    expect(res.text).toContain("/api/admin/employees");
+  });
+});

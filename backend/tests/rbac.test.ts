@@ -231,3 +231,33 @@ describe("audit logging", () => {
     expect(key.status).toBe(200);
   });
 });
+
+// Phase 2 completion: the matrix extended to the remaining protected
+// admin endpoints. Both are gated by admin:dashboard, same as stats.
+describe("authorization matrix — GET /api/admin/flights and /api/admin/bookings (admin:dashboard)", () => {
+  for (const path of ["/api/admin/flights", "/api/admin/bookings"]) {
+    it(`${path}: 401 none/wrong key, 200 key + dashboard roles, 403 for roles without admin:dashboard`, async () => {
+      const none = await request(app).get(path);
+      expect(none.status).toBe(401);
+      expect(none.body.error.code).toBe("ADMIN_KEY_REQUIRED");
+
+      const wrong = await request(app).get(path).set("x-admin-key", "not-the-key");
+      expect(wrong.status).toBe(401);
+
+      const key = await request(app).get(path).set("x-admin-key", ADMIN_API_KEY);
+      expect(key.status).toBe(200);
+
+      for (const role of ["SUPER_ADMINISTRATOR", "ADMINISTRATOR", "OPERATIONS_MANAGER", "AIRPORT_MANAGER"]) {
+        const token = await tokenForRole(role);
+        const res = await request(app).get(path).set("Authorization", `Bearer ${token}`);
+        expect(res.status, `${path} ${role}`).toBe(200);
+      }
+      for (const role of ["PASSENGER", "PILOT", "CHECK_IN_OFFICER", "FINANCE_MANAGER", "HR_MANAGER", "FLEET_MANAGER"]) {
+        const token = await tokenForRole(role);
+        const res = await request(app).get(path).set("Authorization", `Bearer ${token}`);
+        expect(res.status, `${path} ${role}`).toBe(403);
+        expect(res.body.error.code).toBe("PERMISSION_DENIED");
+      }
+    });
+  }
+});

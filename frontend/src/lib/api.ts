@@ -115,6 +115,18 @@ export type AdminFlight = Flight & {
   occupancyPercent: number;
 };
 
+// Phase 2: one audit-log row from GET /api/admin/audit-logs.
+export type AuditLog = {
+  id: string;
+  actor: string; // user id, or "admin-key" for the shared-key path
+  actorRole: string | null;
+  action: string;
+  entity: string;
+  entityId: string | null;
+  metadata: Record<string, unknown> | null;
+  createdAt: string;
+};
+
 // Fallback airport directory (mirrors GET /api/airports) so the search
 // form still renders if the API is unreachable.
 export const FALLBACK_AIRPORTS: Airport[] = [

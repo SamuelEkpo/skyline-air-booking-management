@@ -12,8 +12,18 @@ import {
   optionalAuth,
   requireAuth,
 } from "./auth";
-import { requireAdminOrPermission } from "./rbac";
+import { requireAdminOrPermission, canonicalRole } from "./rbac";
 import { recordAudit, auditActor } from "./audit";
+import {
+  STAFF_ROLES,
+  isStaffRole,
+  isEmployeeCategory,
+  isEmployeeStatus,
+  generateEmployeeId,
+  employeeJson,
+  actorMayManageSuperAdmin,
+} from "./employees";
+import { openApiSpec, docsHtml } from "./openapi";
 
 export const app = express();
 // Phase 1 close-out hardening: secure headers (helmet) + CORS for the
@@ -154,6 +164,18 @@ const bookingInclude = {
 
 app.get("/health", (_req: Request, res: Response) => {
   res.json({ status: "ok", service: "skyline-air-backend" });
+});
+
+// API documentation (Phase 2, spec §9): the OpenAPI document is built in
+// src/openapi.ts and served here; /api/docs is a small landing page that
+// links it. Public, like /health — the document describes the contract
+// and contains no secrets or values.
+app.get("/openapi.json", (_req: Request, res: Response) => {
+  res.json(openApiSpec);
+});
+
+app.get("/api/docs", (_req: Request, res: Response) => {
+  res.type("html").send(docsHtml());
 });
 
 // Airport directory for the network Skyline Air serves in this build.
@@ -687,4 +709,216 @@ app.get("/api/admin/audit-logs", requireAdminOrPermission("admin:audit"), async 
       createdAt: l.createdAt.toISOString(),
     })),
   });
+});
+
+// ---------------------------------------------------------------------------
+// Staff accounts & employee management (Phase 2 completion; spec Module I,
+// roadmap §4.3 step 2 + §5 Phase 2 items 3–4).
+//
+// A staff account is a User row with a staff role (any of the 15 spec
+// roles except PASSENGER) and a bcrypt password hash, plus a 1:1 Employee
+// profile (src/employees.ts). Staff sign in via the existing
+// POST /api/auth/login — the JWT carries the role and RBAC enforces it —
+// so no separate staff login exists. Account creation/updates are gated
+// by employees:write, reads by employees:read (admin key also accepted,
+// as on all /api/admin/* routes), and every mutation is audit-logged.
+//
+// Policy (roadmap §4.2): only a Super Administrator may create a Super
+// Administrator account or modify an existing one; the shared admin key
+// is the documented break-glass credential and is exempt. An
+// ADMINISTRATOR therefore holds admin:users/employees:write for all
+// other roles, exactly as the roadmap's role table specifies.
+// ---------------------------------------------------------------------------
+
+const employeeInclude = { user: true };
+
+function isNonEmptyString(v: unknown): v is string {
+  return typeof v === "string" && v.trim().length > 0;
+}
+
+app.post("/api/admin/employees", requireAdminOrPermission("employees:write"), async (req: Request, res: Response) => {
+  const { firstName, lastName, email, password, phone, role, department, position, category, status } = req.body ?? {};
+  if (
+    !isNonEmptyString(firstName) ||
+    !isNonEmptyString(lastName) ||
+    typeof email !== "string" ||
+    !EMAIL_RE.test(email) ||
+    typeof password !== "string" ||
+    password.length < 8 ||
+    !isStaffRole(role) ||
+    !isNonEmptyString(department) ||
+    !isNonEmptyString(position) ||
+    !isEmployeeCategory(category) ||
+    (status !== undefined && !isEmployeeStatus(status))
+  ) {
+    return error(
+      res, 400, "VALIDATION_ERROR",
+      `firstName, lastName, a valid email, a password of at least 8 characters, a staff role (one of: ${STAFF_ROLES.join(", ")}), department, position and a valid category are required.`,
+    );
+  }
+  if (role === "SUPER_ADMINISTRATOR" && !actorMayManageSuperAdmin(req)) {
+    return error(res, 403, "SUPER_ADMIN_GRANT_DENIED", "Only a Super Administrator can create a Super Administrator account.");
+  }
+  const existing = await prisma.user.findUnique({ where: { email } });
+  if (existing) {
+    return error(res, 409, "EMAIL_TAKEN", "An account with this email already exists.");
+  }
+
+  const passwordHash = await hashPassword(password);
+  // Generate a unique public employee ID (retry on the rare collision).
+  let employeeId = generateEmployeeId();
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const clash = await prisma.employee.findUnique({ where: { employeeId } });
+    if (!clash) break;
+    employeeId = generateEmployeeId();
+  }
+
+  const employee = await prisma.$transaction(async (tx) => {
+    const user = await tx.user.create({
+      data: { firstName, lastName, email, phone: phone ?? null, passwordHash, role },
+    });
+    return tx.employee.create({
+      data: {
+        userId: user.id,
+        employeeId,
+        department,
+        position,
+        category,
+        status: status ?? "ACTIVE",
+      },
+      include: employeeInclude,
+    });
+  });
+
+  const { actor, actorRole } = auditActor(req);
+  await recordAudit({
+    actor,
+    actorRole,
+    action: "staff.create",
+    entity: "Employee",
+    entityId: employee.id,
+    metadata: { employeeId: employee.employeeId, role, category, department },
+  });
+  return res.status(201).json({ employee: employeeJson(employee) });
+});
+
+app.get("/api/admin/employees", requireAdminOrPermission("employees:read"), async (req: Request, res: Response) => {
+  const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
+  const raw = Number(req.query.limit ?? 50);
+  const limit = Number.isInteger(raw) && raw > 0 ? Math.min(raw, 200) : 50;
+  const employees = await prisma.employee.findMany({
+    where: q
+      ? {
+          OR: [
+            { employeeId: { contains: q } },
+            { department: { contains: q } },
+            { user: { firstName: { contains: q } } },
+            { user: { lastName: { contains: q } } },
+            { user: { email: { contains: q } } },
+          ],
+        }
+      : undefined,
+    orderBy: { createdAt: "desc" },
+    take: limit,
+    include: employeeInclude,
+  });
+  const { actor, actorRole } = auditActor(req);
+  await recordAudit({
+    actor,
+    actorRole,
+    action: "employees.list",
+    entity: "Employee",
+    metadata: { query: q || null, returned: employees.length },
+  });
+  return res.json({ employees: employees.map(employeeJson) });
+});
+
+app.get("/api/admin/employees/:id", requireAdminOrPermission("employees:read"), async (req: Request, res: Response) => {
+  const employee = await prisma.employee.findUnique({
+    where: { id: req.params.id },
+    include: employeeInclude,
+  });
+  if (!employee) return error(res, 404, "EMPLOYEE_NOT_FOUND", "No employee exists with that id.");
+  return res.json({ employee: employeeJson(employee) });
+});
+
+app.patch("/api/admin/employees/:id", requireAdminOrPermission("employees:write"), async (req: Request, res: Response) => {
+  const existing = await prisma.employee.findUnique({
+    where: { id: req.params.id },
+    include: employeeInclude,
+  });
+  if (!existing) return error(res, 404, "EMPLOYEE_NOT_FOUND", "No employee exists with that id.");
+
+  const body = req.body ?? {};
+  const { firstName, lastName, email, password, phone, role, department, position, category, status } = body;
+  if (
+    (firstName !== undefined && !isNonEmptyString(firstName)) ||
+    (lastName !== undefined && !isNonEmptyString(lastName)) ||
+    (email !== undefined && (typeof email !== "string" || !EMAIL_RE.test(email))) ||
+    (password !== undefined && (typeof password !== "string" || password.length < 8)) ||
+    (role !== undefined && !isStaffRole(role)) ||
+    (department !== undefined && !isNonEmptyString(department)) ||
+    (position !== undefined && !isNonEmptyString(position)) ||
+    (category !== undefined && !isEmployeeCategory(category)) ||
+    (status !== undefined && !isEmployeeStatus(status))
+  ) {
+    return error(res, 400, "VALIDATION_ERROR", "Provided fields must be valid: names/department/position non-empty, email valid, password at least 8 characters, role a staff role, category and status from the defined lists.");
+  }
+
+  // Super Administrator protection: neither the account's current role
+  // nor a newly assigned role may be SUPER_ADMINISTRATOR unless the
+  // actor is a Super Administrator (or the break-glass admin key).
+  const touchesSuperAdmin =
+    canonicalRole(existing.user.role) === "SUPER_ADMINISTRATOR" || role === "SUPER_ADMINISTRATOR";
+  if (touchesSuperAdmin && !actorMayManageSuperAdmin(req)) {
+    return error(res, 403, "SUPER_ADMIN_GRANT_DENIED", "Only a Super Administrator can modify a Super Administrator account or assign that role.");
+  }
+
+  if (email !== undefined && email !== existing.user.email) {
+    const clash = await prisma.user.findUnique({ where: { email } });
+    if (clash) return error(res, 409, "EMAIL_TAKEN", "An account with this email already exists.");
+  }
+
+  const changed: string[] = [];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const userData: Record<string, any> = {};
+  if (firstName !== undefined) { userData.firstName = firstName; changed.push("firstName"); }
+  if (lastName !== undefined) { userData.lastName = lastName; changed.push("lastName"); }
+  if (email !== undefined) { userData.email = email; changed.push("email"); }
+  if (phone !== undefined) { userData.phone = phone; changed.push("phone"); }
+  if (role !== undefined) { userData.role = role; changed.push("role"); }
+  if (password !== undefined) { userData.passwordHash = await hashPassword(password); changed.push("password"); }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const employeeData: Record<string, any> = {};
+  if (department !== undefined) { employeeData.department = department; changed.push("department"); }
+  if (position !== undefined) { employeeData.position = position; changed.push("position"); }
+  if (category !== undefined) { employeeData.category = category; changed.push("category"); }
+  if (status !== undefined) { employeeData.status = status; changed.push("status"); }
+
+  if (changed.length === 0) {
+    return error(res, 400, "VALIDATION_ERROR", "No updatable fields were provided.");
+  }
+
+  const updated = await prisma.$transaction(async (tx) => {
+    if (Object.keys(userData).length > 0) {
+      await tx.user.update({ where: { id: existing.userId }, data: userData });
+    }
+    if (Object.keys(employeeData).length > 0) {
+      await tx.employee.update({ where: { id: existing.id }, data: employeeData });
+    }
+    return tx.employee.findUnique({ where: { id: existing.id }, include: employeeInclude });
+  });
+
+  const { actor, actorRole } = auditActor(req);
+  await recordAudit({
+    actor,
+    actorRole,
+    action: "staff.update",
+    entity: "Employee",
+    entityId: existing.id,
+    // Field names only — never values, and never the password itself.
+    metadata: { employeeId: existing.employeeId, fields: changed },
+  });
+  return res.json({ employee: employeeJson(updated!) });
 });

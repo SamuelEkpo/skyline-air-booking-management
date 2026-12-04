@@ -32,9 +32,33 @@ model User {
   role      String   @default("PASSENGER") // 15 spec roles as code (src/rbac.ts); legacy "ADMIN" is an alias for ADMINISTRATOR there
 
   bookings Booking[]
+  employee Employee?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+}
+
+// Phase 2 — employee profile (spec Module I, roadmap §3): HR data for a
+// staff account, linked 1:1 to the User row that carries authentication
+// (email, bcrypt passwordHash, RBAC role). Keeping auth in User and the
+// profile here avoids a second credential store and follows the
+// roadmap's "keeps auth in one place, HR data in another" design.
+model Employee {
+  id         String @id @default(uuid())
+  userId     String @unique
+  employeeId String @unique // public staff identifier, e.g. EMP-7K2QX9
+  department String
+  position   String
+  category   String // one of EMPLOYEE_CATEGORIES (src/employees.ts) — the nine spec Module I categories
+  status     String @default("ACTIVE") // ACTIVE | ON_LEAVE | SUSPENDED | TERMINATED
+
+  user User @relation(fields: [userId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([department])
+  @@index([status])
 }
 
 model Flight {

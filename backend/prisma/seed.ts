@@ -80,6 +80,7 @@ async function main() {
   await prisma.booking.deleteMany();
   await prisma.payment.deleteMany();
   await prisma.flight.deleteMany();
+  await prisma.employee.deleteMany();
   await prisma.user.deleteMany();
 
   let flightNo = 100;
@@ -120,8 +121,22 @@ async function main() {
   }
 
   // --- Sample people -------------------------------------------------------
-  await prisma.user.create({
+  // First staff fixture (roadmap §4.3 step 2): the sample operations
+  // user is a staff account (legacy ADMIN role = ADMINISTRATOR) with an
+  // Employee profile. It has no password in the seed — an administrator
+  // sets one via PATCH /api/admin/employees/:id before it can sign in.
+  const opsUser = await prisma.user.create({
     data: { firstName: "Ops", lastName: "Manager", email: "ops@skylineair.example", role: "ADMIN" },
+  });
+  await prisma.employee.create({
+    data: {
+      userId: opsUser.id,
+      employeeId: "EMP-000001",
+      department: "Flight Operations",
+      position: "Operations Manager",
+      category: "FLIGHT_OPERATIONS",
+      status: "ACTIVE",
+    },
   });
   const passengers = [
     { firstName: "Adaeze", lastName: "Okonkwo", email: "adaeze@example.com" },
