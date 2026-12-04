@@ -25,6 +25,19 @@ import {
 } from "./employees";
 import { openApiSpec, docsHtml } from "./openapi";
 import {
+  checkinWindow,
+  checkinWindowJson,
+  signQrPayload,
+  verifyQrPayload,
+  qrDataUrl,
+  ticketJson,
+  boardingPassJson,
+  createTicketsForPassengers,
+  ensureTickets,
+  buildTicketPdf,
+} from "./tickets";
+import { randomUUID } from "crypto";
+import {
   FARE_CLASSES,
   isFareClass,
   type FareClass,
@@ -199,6 +212,23 @@ function bookingJson(b: any) {
           boardingAt: new Date(b.flight.departureAt.getTime() - 40 * 60000).toISOString(),
         }
       : null,
+    // Phase 5: the production check-in window for this booking's
+    // flight (opens 48h before departure, closes 60 minutes before —
+    // src/tickets.ts), so clients can show exactly when check-in is
+    // available instead of guessing.
+    checkInWindow: checkinWindowJson(b.flight.departureAt),
+    // Phase 5: one e-ticket per traveller (Module E) and, once a
+    // traveller has checked in, their boarding pass (Module F). The
+    // QR image itself is served by the boarding-pass endpoint — only
+    // the payload string travels with the booking.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    tickets: (b.tickets ?? []).map((t: any) => ticketJson(t, b, money)),
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    boardingPasses: (b.passengers ?? [])
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      .filter((p: any) => p.boardingPass)
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      .map((p: any) => boardingPassJson(p.boardingPass, p.ticket, b)),
     passenger: {
       firstName: b.user.firstName,
       lastName: b.user.lastName,
@@ -226,7 +256,13 @@ const bookingInclude = {
   flight: { include: { aircraft: true } },
   payments: { orderBy: { createdAt: "desc" as const }, take: 1 },
   // Phase 4: travellers in booking order (lead first).
-  passengers: { orderBy: { createdAt: "asc" as const } },
+  // Phase 5: each traveller's ticket and boarding pass ride along so
+  // bookingJson can serve the wallet views without extra queries.
+  passengers: {
+    orderBy: { createdAt: "asc" as const },
+    include: { ticket: true, boardingPass: true },
+  },
+  tickets: true,
 };
 
 // Phase 4: attach computed fare-class data to a booking's flight so
@@ -326,8 +362,37 @@ app.post("/api/auth/login", loginLimiter, async (req: Request, res: Response) =>
   return res.json({ token: issueToken(u), user: u });
 });
 
-app.get("/api/auth/me", requireAuth, (req: Request, res: Response) => {
-  return res.json({ user: req.authUser });
+app.get("/api/auth/me", requireAuth, async (req: Request, res: Response) => {
+  const user = await prisma.user.findUnique({ where: { id: req.authUser!.id } });
+  if (!user) return error(res, 401, "AUTH_REQUIRED", "Sign in is required for this endpoint.");
+  // Phase 5 (portal completion): the profile carries the phone number
+  // alongside the standard user shape.
+  return res.json({ user: { ...userJson(user), phone: user.phone } });
+});
+
+// Phase 5 — profile self-update (roadmap §5 Phase 5 item 3, Module D
+// "permitted updates"): a signed-in passenger may update their own
+// name and phone. Email is the account identity (and the guest-claim
+// key) and role is staff-managed, so neither is changeable here.
+app.patch("/api/auth/me", requireAuth, async (req: Request, res: Response) => {
+  const { firstName, lastName, phone } = req.body ?? {};
+  if (
+    (firstName !== undefined && !isNonEmptyString(firstName)) ||
+    (lastName !== undefined && !isNonEmptyString(lastName)) ||
+    (phone !== undefined && phone !== null && typeof phone !== "string")
+  ) {
+    return error(res, 400, "VALIDATION_ERROR", "firstName and lastName must be non-empty strings and phone a string when provided.");
+  }
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const data: Record<string, any> = {};
+  if (firstName !== undefined) data.firstName = firstName;
+  if (lastName !== undefined) data.lastName = lastName;
+  if (phone !== undefined) data.phone = phone;
+  if (Object.keys(data).length === 0) {
+    return error(res, 400, "VALIDATION_ERROR", "No updatable fields were provided.");
+  }
+  const user = await prisma.user.update({ where: { id: req.authUser!.id }, data });
+  return res.json({ user: { ...userJson(user), phone: user.phone } });
 });
 
 app.get("/api/auth/bookings", requireAuth, async (req: Request, res: Response) => {
@@ -595,6 +660,11 @@ app.post("/api/bookings", bookingLimiter, optionalAuth, async (req: Request, res
         fareClass,
       },
     });
+    // Phase 5: the created traveller rows, collected so their
+    // e-tickets can be issued in the same transaction (Module E:
+    // automatic e-ticket generation on a confirmed booking).
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const createdPassengers: any[] = [];
     if (travellers) {
       for (const t of travellers) {
         const bp = await tx.bookingPassenger.create({
@@ -608,6 +678,7 @@ app.post("/api/bookings", bookingLimiter, optionalAuth, async (req: Request, res
             seat: t.seat ?? null,
           },
         });
+        createdPassengers.push(bp);
         if (t.seat) {
           await tx.seatReservation.create({
             data: { flightId, seat: t.seat, bookingId: created.id, bookingPassengerId: bp.id },
@@ -616,7 +687,7 @@ app.post("/api/bookings", bookingLimiter, optionalAuth, async (req: Request, res
       }
     } else {
       // Legacy shape: a single lead row carrying the whole fare.
-      await tx.bookingPassenger.create({
+      const bp = await tx.bookingPassenger.create({
         data: {
           bookingId: created.id,
           firstName: user.firstName,
@@ -627,7 +698,9 @@ app.post("/api/bookings", bookingLimiter, optionalAuth, async (req: Request, res
           seat: null,
         },
       });
+      createdPassengers.push(bp);
     }
+    await createTicketsForPassengers(tx, created, createdPassengers);
     // Payment STUB: record the intent only. No provider is integrated and
     // no money is collected in this build (docs/mvp-scope.md).
     await tx.payment.create({
@@ -700,6 +773,19 @@ app.post("/api/bookings/:reference/cancel", async (req: Request, res: Response) 
       where: { bookingId: booking.id, status: "PENDING" },
       data: { status: "CANCELLED" },
     });
+    // Phase 5: void every ticket on the booking and remove any
+    // boarding passes — a cancelled booking's QR must never validate.
+    // The ticket rows stay (status VOID) as the record of what was
+    // issued; the passes go, so staff verification finds nothing
+    // boardable for this booking.
+    const voidable = await tx.ticket.findMany({ where: { bookingId: booking.id }, select: { id: true } });
+    if (voidable.length > 0) {
+      await tx.boardingPass.deleteMany({ where: { ticketId: { in: voidable.map((t) => t.id) } } });
+      await tx.ticket.updateMany({
+        where: { bookingId: booking.id, status: "ISSUED" },
+        data: { status: "VOID", voidedAt: new Date() },
+      });
+    }
     // Phase 4: release every seat hold — SeatReservation rows are
     // deleted (the audit trail of the hold lives in the booking's
     // history, and deleting is what makes the seat reservable again)
@@ -724,25 +810,173 @@ app.post("/api/bookings/:reference/cancel", async (req: Request, res: Response) 
 });
 
 // ---------------------------------------------------------------------------
-// Online check-in (Phase 3, extended in Phase 4). Window: for this demo
-// build, check-in is open from booking until departure (stated in the
-// UI) — a production build would open 24–48h before departure.
+// Online check-in (Phase 3, extended in Phase 4, completed in Phase 5).
 //
-// Phase 4 seat behaviour: travellers who selected seats at booking keep
-// them — check-in uses the booked seats and the booking-level seat on
-// the boarding pass is the lead seated traveller's booked seat.
-// Travellers without a seat are assigned one inside their booked cabin
-// class (deterministic walk over the class zone, skipping every held
-// seat), and the assignment is recorded as a SeatReservation so the
-// seat map stays truthful. Bookings with no traveller rows at all
-// (created before Phase 4) keep the original whole-cabin assignment.
-// Per-passenger check-in and boarding passes remain Phase 5.
+// Phase 5 changes:
+//  - Production window (roadmap §5 Phase 5 item 4): check-in opens
+//    48h before departure and closes 60 minutes before (env-tunable,
+//    src/tickets.ts) — the Phase 3 demo window is gone. The window is
+//    reported on every booking (checkInWindow) and enforced here.
+//  - Per-passenger check-in (Module F): each traveller checks in
+//    individually and receives a BoardingPass record with a real QR
+//    payload. The booking-level endpoint below checks in every
+//    traveller who has not yet checked in and keeps its original
+//    contract (the booking JSON); the per-passenger endpoint is
+//    POST /api/bookings/:reference/passengers/:passengerId/check-in.
+//  - The booking flips to CHECKED_IN when every seated traveller
+//    holds a pass; Booking.seat/checkedInAt then mirror the lead
+//    seated traveller, exactly as the Phase 3/4 responses presented.
+//  - Seat behaviour is unchanged from Phase 4: booked seats are kept,
+//    unseated travellers are assigned inside their booked cabin class
+//    and the assignment is recorded as a SeatReservation.
 // ---------------------------------------------------------------------------
 
 function hashCode(s: string): number {
   let h = 0;
   for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
   return h;
+}
+
+// The window gate shared by both check-in endpoints. Returns true
+// when the request may proceed; otherwise the error has been sent.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function enforceCheckinWindow(booking: any, res: Response): boolean {
+  const w = checkinWindow(booking.flight.departureAt);
+  if (w.state === "NOT_OPEN") {
+    res.status(409).json({
+      error: {
+        code: "CHECK_IN_NOT_OPEN",
+        message: `Check-in for this flight opens at ${w.opensAt.toISOString()} (48 hours before departure).`,
+        opensAt: w.opensAt.toISOString(),
+        closesAt: w.closesAt.toISOString(),
+      },
+    });
+    return false;
+  }
+  if (w.state === "CLOSED") {
+    if (booking.flight.departureAt.getTime() <= Date.now()) {
+      error(res, 409, "FLIGHT_DEPARTED", "This flight has already departed; check-in is closed.");
+    } else {
+      res.status(409).json({
+        error: {
+          code: "CHECK_IN_CLOSED",
+          message: `Check-in for this flight closed at ${w.closesAt.toISOString()} (60 minutes before departure).`,
+          opensAt: w.opensAt.toISOString(),
+          closesAt: w.closesAt.toISOString(),
+        },
+      });
+    }
+    return false;
+  }
+  return true;
+}
+
+type PassengerCheckInOutcome =
+  | { ok: true }
+  | { ok: false; status: number; code: string; message: string };
+
+// Check in ONE traveller: assign a seat when needed, create the
+// BoardingPass with its signed QR payload, and flip the booking to
+// CHECKED_IN once every seated traveller holds a pass. Assumes the
+// caller has already validated booking status and the window.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function performPassengerCheckIn(booking: any, passenger: any): Promise<PassengerCheckInOutcome> {
+  const existing = await prisma.boardingPass.findUnique({ where: { bookingPassengerId: passenger.id } });
+  if (existing) {
+    return { ok: false, status: 409, code: "ALREADY_CHECKED_IN", message: `${passenger.firstName} ${passenger.lastName} is already checked in.` };
+  }
+  // The traveller's ticket must exist before a pass can reference it
+  // (bookings created before Phase 5 are issued lazily here).
+  await ensureTickets(booking);
+  const ticket = await prisma.ticket.findUnique({ where: { bookingPassengerId: passenger.id } });
+  if (!ticket || ticket.status === "VOID") {
+    return { ok: false, status: 409, code: "NOT_CHECKABLE", message: "This traveller's ticket is not in a checkable state." };
+  }
+
+  // Seat: booked seats are kept; unseated seated travellers are
+  // assigned inside their booked cabin class (Phase 4 walk). Infants
+  // hold no seat — their pass records seat null (lap infant).
+  let seat: string | null = passenger.seat ?? null;
+  let newlyAssigned = false;
+  if (passenger.type !== "INFANT" && !seat) {
+    const taken = await takenSeats(booking.flightId);
+    const fareClass = isFareClass(passenger.fareClass) ? passenger.fareClass : "ECONOMY";
+    const range = classSeatRange(booking.flight.totalSeats, fareClass);
+    const zoneSize = Math.max(range.end - range.start, 1);
+    const start = range.start + (hashCode(`${booking.reference}:${passenger.id}`) % zoneSize);
+    for (let i = 0; i < zoneSize; i++) {
+      const idx = range.start + ((start - range.start + i) % zoneSize);
+      const candidate = seatLabel(idx);
+      if (!taken.has(candidate)) {
+        seat = candidate;
+        break;
+      }
+    }
+    if (!seat) {
+      return { ok: false, status: 409, code: "NO_SEATS_AVAILABLE", message: `No seats remain in the ${fareClass} cabin for check-in on this flight.` };
+    }
+    newlyAssigned = true;
+  }
+
+  const passId = randomUUID();
+  const qrPayload = signQrPayload(
+    {
+      typ: "BOARDING_PASS",
+      ticketNumber: ticket.ticketNumber,
+      reference: booking.reference,
+      boardingPassId: passId,
+      flightId: booking.flightId,
+    },
+    booking.flight.arrivalAt,
+  );
+
+  const created = await prisma.$transaction(async (tx) => {
+    if (newlyAssigned && seat) {
+      await tx.bookingPassenger.update({ where: { id: passenger.id }, data: { seat } });
+      await tx.seatReservation.create({
+        data: { flightId: booking.flightId, seat, bookingId: booking.id, bookingPassengerId: passenger.id },
+      });
+    }
+    const pass = await tx.boardingPass.create({
+      data: {
+        id: passId,
+        bookingPassengerId: passenger.id,
+        ticketId: ticket.id,
+        seat,
+        gate: gateFor(booking.flight),
+        boardingAt: new Date(booking.flight.departureAt.getTime() - 40 * 60000),
+        qrPayload,
+      },
+    });
+    // Booking-level completion: when every seated traveller now holds
+    // a pass, the booking itself is CHECKED_IN (the Phase 3/4 state),
+    // with the lead seated traveller's seat mirrored onto the booking.
+    const travellers = await tx.bookingPassenger.findMany({
+      where: { bookingId: booking.id },
+      orderBy: { createdAt: "asc" },
+      include: { boardingPass: true },
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const seated = travellers.filter((p: any) => p.type !== "INFANT");
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    if (seated.every((p: any) => p.boardingPass)) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const lead = seated.find((p: any) => p.id === passenger.id) ?? seated[0];
+      const leadSeat = lead.id === passenger.id ? seat : (lead.seat ?? null);
+      await tx.booking.update({
+        where: { id: booking.id },
+        data: { status: "CHECKED_IN", seat: leadSeat, checkedInAt: new Date() },
+      });
+    }
+    return pass;
+  }).catch((e: Error & { code?: string }) => {
+    if (e.code === "P2002") return null; // concurrent check-in for this traveller, or a seat race
+    throw e;
+  });
+  if (!created) {
+    return { ok: false, status: 409, code: "SEAT_TAKEN", message: "A seat was just taken by another check-in. Please try again." };
+  }
+  return { ok: true };
 }
 
 app.post("/api/bookings/:reference/check-in", async (req: Request, res: Response) => {
@@ -757,18 +991,17 @@ app.post("/api/bookings/:reference/check-in", async (req: Request, res: Response
   if (booking.status !== "CONFIRMED") {
     return error(res, 409, "NOT_CHECKABLE", `A ${booking.status.toLowerCase()} booking cannot be checked in.`);
   }
-  if (booking.flight.departureAt.getTime() <= Date.now()) {
-    return error(res, 409, "FLIGHT_DEPARTED", "This flight has already departed; check-in is closed.");
-  }
+  if (!enforceCheckinWindow(booking, res)) return;
 
-  const taken = await takenSeats(booking.flightId);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const travellers: any[] = booking.passengers ?? [];
 
   if (travellers.length === 0) {
-    // Legacy booking (no traveller rows): original Phase 3 behaviour —
-    // one seat for the booking, walked over the whole cabin from a
-    // reference-derived offset, skipping every held seat.
+    // Legacy booking (no traveller rows — created before Phase 4):
+    // original Phase 3 behaviour, one seat for the booking walked
+    // over the whole cabin. No BoardingPass can be issued: there is
+    // no traveller row to attach it to.
+    const taken = await takenSeats(booking.flightId);
     const capacity = booking.flight.totalSeats;
     const start = hashCode(booking.reference) % capacity;
     let seat: string | null = null;
@@ -788,63 +1021,71 @@ app.post("/api/bookings/:reference/check-in", async (req: Request, res: Response
     return res.json(bookingJson(await bookingWithClasses(updated)));
   }
 
-  // Phase 4 bookings: every seated traveller ends check-in with a seat.
-  // Booked seats are already held by this booking's own reservations
-  // (they are in `taken` because they belong to this booking — that is
-  // correct, they are ours). Unseated travellers are assigned within
-  // the booking's class zone.
-  const fareClass = isFareClass(booking.fareClass) ? booking.fareClass : "ECONOMY";
-  const range = classSeatRange(booking.flight.totalSeats, fareClass);
-  const zoneSize = Math.max(range.end - range.start, 1);
-  const used = new Set(taken);
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const assignments: { passengerId: string; seat: string }[] = [];
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const seated = travellers.filter((p: any) => p.type !== "INFANT");
-  for (const p of seated) {
-    if (p.seat) {
-      used.add(p.seat);
-      continue;
-    }
-    const start = range.start + (hashCode(`${booking.reference}:${p.id}`) % zoneSize);
-    let seat: string | null = null;
-    for (let i = 0; i < zoneSize; i++) {
-      const idx = range.start + ((start - range.start + i) % zoneSize);
-      const candidate = seatLabel(idx);
-      if (!used.has(candidate)) {
-        seat = candidate;
-        break;
-      }
-    }
-    if (!seat) {
-      return error(res, 409, "NO_SEATS_AVAILABLE", `No seats remain in the ${fareClass} cabin for check-in on this flight.`);
-    }
-    used.add(seat);
-    assignments.push({ passengerId: p.id, seat });
+  // Phase 5: check in every traveller who has not yet checked in.
+  // Travellers already holding a pass (from a per-passenger check-in)
+  // are skipped, so a mixed flow still completes the booking.
+  for (const p of travellers) {
+    if (p.boardingPass) continue;
+    const outcome = await performPassengerCheckIn(booking, p);
+    if (!outcome.ok) return error(res, outcome.status, outcome.code, outcome.message);
   }
+  const updated = await prisma.booking.findUnique({ where: { id: booking.id }, include: bookingInclude });
+  return res.json(bookingJson(await bookingWithClasses(updated!)));
+});
 
-  const leadSeat =
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    seated.find((p: any) => p.seat)?.seat ?? assignments[0]?.seat ?? null;
-
-  const updated = await prisma.$transaction(async (tx) => {
-    for (const a of assignments) {
-      await tx.bookingPassenger.update({ where: { id: a.passengerId }, data: { seat: a.seat } });
-      await tx.seatReservation.create({
-        data: { flightId: booking.flightId, seat: a.seat, bookingId: booking.id, bookingPassengerId: a.passengerId },
-      });
-    }
-    return tx.booking.update({
-      where: { id: booking.id },
-      data: { status: "CHECKED_IN", seat: leadSeat, checkedInAt: new Date() },
-      include: bookingInclude,
-    });
-  }).catch((e: Error & { code?: string }) => {
-    if (e.code === "P2002") return null; // a concurrent check-in took a seat first
-    throw e;
+// Per-passenger check-in (Phase 5, Module F): one traveller checks in
+// and receives their own boarding pass. Access follows the other
+// booking-scoped routes: the booking reference is the credential
+// (guest flow), with an optional account token accepted.
+app.post("/api/bookings/:reference/passengers/:passengerId/check-in", optionalAuth, async (req: Request, res: Response) => {
+  const booking = await prisma.booking.findUnique({
+    where: { reference: req.params.reference },
+    include: bookingInclude,
   });
-  if (!updated) return error(res, 409, "SEAT_TAKEN", "A seat was just taken by another check-in. Please try again.");
-  return res.json(bookingJson(await bookingWithClasses(updated)));
+  if (!booking) return error(res, 404, "BOOKING_NOT_FOUND", "No booking exists with that reference.");
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const passenger = (booking.passengers ?? []).find((p: any) => p.id === req.params.passengerId);
+  if (!passenger) return error(res, 404, "PASSENGER_NOT_FOUND", "No traveller with that id exists on this booking.");
+  if (booking.status === "CANCELLED" || booking.status === "PENDING") {
+    return error(res, 409, "NOT_CHECKABLE", `A ${booking.status.toLowerCase()} booking cannot be checked in.`);
+  }
+  if (passenger.boardingPass) {
+    return error(res, 409, "ALREADY_CHECKED_IN", `${passenger.firstName} ${passenger.lastName} is already checked in.`);
+  }
+  if (!enforceCheckinWindow(booking, res)) return;
+
+  const outcome = await performPassengerCheckIn(booking, passenger);
+  if (!outcome.ok) return error(res, outcome.status, outcome.code, outcome.message);
+
+  const updated = await prisma.booking.findUnique({ where: { id: booking.id }, include: bookingInclude });
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const updatedPassenger = (updated!.passengers ?? []).find((p: any) => p.id === passenger.id)!;
+  return res.status(201).json({
+    boardingPass: boardingPassJson(updatedPassenger.boardingPass, updatedPassenger.ticket, updated!),
+    booking: bookingJson(await bookingWithClasses(updated!)),
+  });
+});
+
+// One traveller's boarding pass, including the QR image (a data URL
+// rendering of the signed payload — a real, scannable QR code).
+app.get("/api/bookings/:reference/passengers/:passengerId/boarding-pass", async (req: Request, res: Response) => {
+  const booking = await prisma.booking.findUnique({
+    where: { reference: req.params.reference },
+    include: bookingInclude,
+  });
+  if (!booking) return error(res, 404, "BOOKING_NOT_FOUND", "No booking exists with that reference.");
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const passenger = (booking.passengers ?? []).find((p: any) => p.id === req.params.passengerId);
+  if (!passenger) return error(res, 404, "PASSENGER_NOT_FOUND", "No traveller with that id exists on this booking.");
+  if (!passenger.boardingPass) {
+    return error(res, 404, "NOT_CHECKED_IN", "This traveller has not checked in yet, so no boarding pass exists.");
+  }
+  return res.json({
+    boardingPass: {
+      ...boardingPassJson(passenger.boardingPass, passenger.ticket, booking),
+      qrImage: await qrDataUrl(passenger.boardingPass.qrPayload),
+    },
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1010,6 +1251,18 @@ app.post("/api/bookings/:reference/modify", optionalAuth, async (req: Request, r
       where: { bookingId: booking.id, status: "PENDING" },
       data: { amount: newTotal, currency: newFlight.currency },
     });
+    // Phase 5: tickets follow the modification. Their displayed
+    // flight/class/seat content is derived from the booking at read
+    // time, so only the stored fare snapshot needs re-syncing — from
+    // the travellers' just-updated fare rows, so the ticket can never
+    // show a fare the booking no longer carries.
+    const repriced = await tx.bookingPassenger.findMany({ where: { bookingId: booking.id } });
+    for (const p of repriced) {
+      await tx.ticket.updateMany({
+        where: { bookingPassengerId: p.id, status: "ISSUED" },
+        data: { fareAmount: p.fareAmount, currency: newFlight.currency },
+      });
+    }
     return tx.booking.update({
       where: { id: booking.id },
       data: {
@@ -1066,6 +1319,183 @@ app.post("/api/bookings/:reference/modify", optionalAuth, async (req: Request, r
   });
 });
 
+// ---------------------------------------------------------------------------
+// Ticketing & boarding (Phase 5, Modules E + F).
+//
+// Passenger-facing access follows the existing booking-scoped
+// pattern: the booking reference (or the unguessable ticket number)
+// is the credential, exactly as GET /api/bookings/:reference has
+// always worked for guests; signed-in owners see the same data via
+// /api/auth/bookings. Staff endpoints sit behind the usual admin
+// gates (boarding:validate for gate work, tickets:read for ticket
+// search — admin key also accepted, as on all /api/admin/* routes).
+// ---------------------------------------------------------------------------
+
+// All tickets for one booking. Tickets are issued in the booking
+// transaction; ensureTickets covers bookings created before Phase 5.
+app.get("/api/bookings/:reference/tickets", async (req: Request, res: Response) => {
+  const booking = await prisma.booking.findUnique({
+    where: { reference: req.params.reference },
+    include: bookingInclude,
+  });
+  if (!booking) return error(res, 404, "BOOKING_NOT_FOUND", "No booking exists with that reference.");
+  const tickets = await ensureTickets(booking);
+  const fresh = await prisma.booking.findUnique({ where: { id: booking.id }, include: bookingInclude });
+  return res.json({
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    tickets: tickets.map((t: any) => ticketJson(t, fresh!, money)),
+  });
+});
+
+// One ticket by number, with its full derived content.
+app.get("/api/tickets/:ticketNumber", async (req: Request, res: Response) => {
+  const ticket = await prisma.ticket.findUnique({ where: { ticketNumber: req.params.ticketNumber } });
+  if (!ticket) return error(res, 404, "TICKET_NOT_FOUND", "No ticket exists with that number.");
+  const booking = await prisma.booking.findUnique({ where: { id: ticket.bookingId }, include: bookingInclude });
+  return res.json({ ticket: ticketJson(ticket, booking!, money) });
+});
+
+// The downloadable PDF e-ticket for one ticket (generated on demand
+// with pdfkit; the traveller's boarding-pass QR is embedded once
+// they have checked in).
+app.get("/api/tickets/:ticketNumber/pdf", async (req: Request, res: Response) => {
+  const ticket = await prisma.ticket.findUnique({ where: { ticketNumber: req.params.ticketNumber } });
+  if (!ticket) return error(res, 404, "TICKET_NOT_FOUND", "No ticket exists with that number.");
+  const booking = await prisma.booking.findUnique({ where: { id: ticket.bookingId }, include: bookingInclude });
+  const pdf = await buildTicketPdf(ticket, booking!, money);
+  res.setHeader("Content-Type", "application/pdf");
+  res.setHeader("Content-Disposition", `attachment; filename="skyline-ticket-${ticket.ticketNumber}.pdf"`);
+  return res.send(pdf);
+});
+
+// Staff boarding validation (Module F): a gate agent scans the QR
+// (its signed payload) or keys in ticket number + booking reference.
+// The signature is verified, the pass is loaded, and boardedAt is set
+// exactly once — a second scan is a 409, which is what prevents
+// duplicate boarding. Every outcome is audit-logged.
+app.post("/api/admin/boarding/validate", requireAdminOrPermission("boarding:validate"), async (req: Request, res: Response) => {
+  const { payload, ticketNumber, reference } = req.body ?? {};
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let pass: any = null;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let ticket: any = null;
+
+  if (typeof payload === "string" && payload.length > 0) {
+    const decoded = verifyQrPayload(payload);
+    if (!decoded) {
+      return error(res, 400, "INVALID_QR", "This QR code could not be verified. It may be forged, damaged or expired.");
+    }
+    pass = await prisma.boardingPass.findUnique({ where: { id: decoded.boardingPassId } });
+    if (!pass) return error(res, 404, "BOARDING_PASS_NOT_FOUND", "No boarding pass matches this QR code.");
+    ticket = await prisma.ticket.findUnique({ where: { id: pass.ticketId } });
+    if (!ticket || ticket.ticketNumber !== decoded.ticketNumber) {
+      return error(res, 400, "INVALID_QR", "This QR code does not match the ticket it claims to belong to.");
+    }
+  } else if (typeof ticketNumber === "string" && typeof reference === "string") {
+    ticket = await prisma.ticket.findUnique({ where: { ticketNumber } });
+    if (!ticket) return error(res, 404, "TICKET_NOT_FOUND", "No ticket exists with that number.");
+    const booking = await prisma.booking.findUnique({ where: { id: ticket.bookingId } });
+    if (!booking || booking.reference !== reference) {
+      return error(res, 400, "REFERENCE_MISMATCH", "That ticket number and booking reference do not belong together.");
+    }
+    if (ticket.status === "VOID" || booking.status === "CANCELLED") {
+      const { actor, actorRole } = auditActor(req);
+      await recordAudit({ actor, actorRole, action: "boarding.validate.rejected", entity: "Ticket", entityId: ticket.id, metadata: { ticketNumber: ticket.ticketNumber, reason: "TICKET_VOID" } });
+      return error(res, 409, "TICKET_VOID", "This ticket was voided when its booking was cancelled. The passenger must not board.");
+    }
+    pass = await prisma.boardingPass.findUnique({ where: { ticketId: ticket.id } });
+    if (!pass) return error(res, 404, "NOT_CHECKED_IN", "This traveller has not checked in yet, so there is no boarding pass to validate.");
+  } else {
+    return error(res, 400, "VALIDATION_ERROR", "Provide either payload (the scanned QR content) or ticketNumber + reference.");
+  }
+
+  const booking = await prisma.booking.findUnique({ where: { id: ticket.bookingId }, include: bookingInclude });
+  const { actor, actorRole } = auditActor(req);
+
+  if (ticket.status === "VOID" || booking!.status === "CANCELLED") {
+    await recordAudit({ actor, actorRole, action: "boarding.validate.rejected", entity: "Ticket", entityId: ticket.id, metadata: { ticketNumber: ticket.ticketNumber, reason: "TICKET_VOID" } });
+    return error(res, 409, "TICKET_VOID", "This ticket was voided when its booking was cancelled. The passenger must not board.");
+  }
+  if (pass.boardedAt) {
+    await recordAudit({ actor, actorRole, action: "boarding.validate.rejected", entity: "BoardingPass", entityId: pass.id, metadata: { ticketNumber: ticket.ticketNumber, reason: "ALREADY_BOARDED", boardedAt: pass.boardedAt.toISOString() } });
+    return res.status(409).json({
+      error: {
+        code: "ALREADY_BOARDED",
+        message: `This boarding pass was already validated at ${pass.boardedAt.toISOString()}. The passenger must not board twice.`,
+      },
+      boardingPass: boardingPassJson(pass, ticket, booking!),
+    });
+  }
+
+  const updated = await prisma.boardingPass.update({ where: { id: pass.id }, data: { boardedAt: new Date() } });
+  await recordAudit({ actor, actorRole, action: "boarding.validate", entity: "BoardingPass", entityId: pass.id, metadata: { ticketNumber: ticket.ticketNumber, reference: booking!.reference, flightId: booking!.flightId } });
+  const fresh = await prisma.booking.findUnique({ where: { id: ticket.bookingId }, include: bookingInclude });
+  return res.json({ validated: true, boardingPass: boardingPassJson(updated, ticket, fresh!) });
+});
+
+// Staff monitoring list for one flight (Module F: checked-in/boarded
+// monitoring): every boarding pass issued for the flight, with its
+// boarded state, plus the counts. A permission-gated read of
+// passenger data, so it is audit-logged like the passenger list.
+app.get("/api/admin/flights/:id/boarding", requireAdminOrPermission("boarding:validate"), async (req: Request, res: Response) => {
+  const flight = await prisma.flight.findUnique({ where: { id: req.params.id } });
+  if (!flight) return error(res, 404, "FLIGHT_NOT_FOUND", "No flight exists with that id.");
+  const bookings = await prisma.booking.findMany({
+    where: { flightId: flight.id, status: { not: "CANCELLED" } },
+    include: bookingInclude,
+    orderBy: { createdAt: "asc" },
+  });
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const passes: any[] = [];
+  for (const b of bookings) {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    for (const p of b.passengers ?? []) {
+      if (p.boardingPass) passes.push(boardingPassJson(p.boardingPass, p.ticket, b));
+    }
+  }
+  const { actor, actorRole } = auditActor(req);
+  await recordAudit({ actor, actorRole, action: "boarding.list", entity: "Flight", entityId: flight.id, metadata: { flightNumber: flight.flightNumber, returned: passes.length } });
+  return res.json({
+    flight: { id: flight.id, flightNumber: flight.flightNumber, origin: flight.origin, destination: flight.destination, departureAt: flight.departureAt.toISOString(), status: flight.status },
+    counts: { checkedIn: passes.length, boarded: passes.filter((p) => p.boardedAt).length },
+    boardingPasses: passes,
+  });
+});
+
+// Admin ticket search (Module E/F back office): by ticket number,
+// booking reference, passenger name or booker email. Gated by
+// tickets:read and audit-logged, like the other passenger-data reads.
+app.get("/api/admin/tickets", requireAdminOrPermission("tickets:read"), async (req: Request, res: Response) => {
+  const q = typeof req.query.q === "string" ? req.query.q.trim().toLowerCase() : "";
+  const raw = Number(req.query.limit ?? 50);
+  const limit = Number.isInteger(raw) && raw > 0 ? Math.min(raw, 200) : 50;
+  const tickets = await prisma.ticket.findMany({ orderBy: { issuedAt: "desc" }, take: 500 });
+  const bookingIds = [...new Set(tickets.map((t) => t.bookingId))];
+  const bookings = await prisma.booking.findMany({ where: { id: { in: bookingIds } }, include: bookingInclude });
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const byId = new Map(bookings.map((b: any) => [b.id, b]));
+  const matched = tickets.filter((t) => {
+    if (!q) return true;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const b: any = byId.get(t.bookingId);
+    if (!b) return false;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const p = (b.passengers ?? []).find((x: any) => x.id === t.bookingPassengerId);
+    const haystack = [
+      t.ticketNumber,
+      b.reference,
+      b.user.email,
+      p ? `${p.firstName} ${p.lastName}` : "",
+    ].join(" ").toLowerCase();
+    return haystack.includes(q);
+  }).slice(0, limit);
+  const { actor, actorRole } = auditActor(req);
+  await recordAudit({ actor, actorRole, action: "tickets.list", entity: "Ticket", metadata: { query: q || null, returned: matched.length } });
+  return res.json({
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    tickets: matched.map((t: any) => ticketJson(t, byId.get(t.bookingId), money)),
+  });
+});
 // ---------------------------------------------------------------------------
 // Admin read endpoints (pro-polish pass). Read-only views over the same data
 // the booking flow writes, for the operations dashboard. Phase 3: every

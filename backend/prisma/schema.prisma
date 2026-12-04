@@ -236,6 +236,7 @@ model Booking {
   payments Payment[]
   passengers BookingPassenger[]
   seatReservations SeatReservation[]
+  tickets  Ticket[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -266,11 +267,76 @@ model BookingPassenger {
 
   booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
   seatReservation SeatReservation?
+  ticket Ticket?
+  boardingPass BoardingPass?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([bookingId])
+}
+
+// Phase 5 — the e-ticket for one traveller on one booking (spec
+// Module E, roadmap §3/§5). One ticket per BookingPassenger, issued in
+// the same transaction that confirms the booking, with a unique ticket
+// number. Only the fare snapshot and lifecycle state live here: the
+// ticket's displayed content (passenger, flight, route, times, class,
+// seat) is derived from the booking/flight/passenger rows at read time
+// so a booking modification can never leave a ticket showing a stale
+// flight — the fare snapshot is re-synced by the modification flow.
+// Status: ISSUED | VOID (voided when the booking is cancelled).
+// Validity: a ticket is only valid for travel once its booking is
+// confirmed AND the payment is PAID (spec Module E). Payments are the
+// Phase 6 stub in this build (never PAID), so issued tickets honestly
+// report validForTravel=false with the stub payment state — see
+// src/tickets.ts ticketJson.
+model Ticket {
+  id                 String   @id @default(uuid())
+  ticketNumber       String   @unique // TKT-XXXXXXXX (src/tickets.ts)
+  bookingId          String
+  bookingPassengerId String   @unique
+  status             String   @default("ISSUED") // ISSUED | VOID
+  fareAmount         Float // design: Decimal(10,2) on PostgreSQL — snapshot of BookingPassenger.fareAmount at issue/last modification
+  currency           String
+  issuedAt           DateTime @default(now())
+  voidedAt           DateTime?
+
+  booking          Booking          @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  bookingPassenger BookingPassenger @relation(fields: [bookingPassengerId], references: [id], onDelete: Cascade)
+  boardingPass     BoardingPass?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([bookingId])
+  @@index([status])
+}
+
+// Phase 5 — one traveller's boarding pass (spec Module F, roadmap
+// §3/§5: check-in events fold into this record rather than a separate
+// CheckIns table). Created by per-passenger check-in. qrPayload is the
+// signed token encoded in the printed QR code (src/tickets.ts): staff
+// verify the signature AND this row at the boarding-validation
+// endpoint, and boardedAt is set exactly once — a second validation is
+// rejected, which is what prevents duplicate boarding.
+model BoardingPass {
+  id                 String    @id @default(uuid())
+  bookingPassengerId String    @unique
+  ticketId           String    @unique
+  seat               String? // null for lap infants (they share the accompanying adult's seat)
+  gate               String
+  boardingAt         DateTime // departure minus 40 minutes, as on the Phase 3 pass
+  qrPayload          String // signed verification token encoded in the QR code
+  checkedInAt        DateTime  @default(now())
+  boardedAt          DateTime? // set once by the boarding-validation endpoint
+
+  bookingPassenger BookingPassenger @relation(fields: [bookingPassengerId], references: [id], onDelete: Cascade)
+  ticket           Ticket           @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([boardedAt])
 }
 
 // Phase 4 — a seat held on a flight for one traveller (roadmap §3:

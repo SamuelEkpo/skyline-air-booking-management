@@ -3,6 +3,7 @@
 import { useState } from "react";
 import {
   Airport,
+  BoardingPass,
   Booking,
   FareClass,
   Flight,
@@ -12,57 +13,39 @@ import {
   fareClassLabel,
   FARE_CLASSES,
   fetchAirports,
+  fetchBoardingPass,
   formatDate,
   formatMoney,
   formatTime,
+  ticketPdfUrl,
   FALLBACK_AIRPORTS,
 } from "../../lib/api";
 import { useEffect } from "react";
 
-// QR-style visual generated locally from the booking reference + seat:
-// a deterministic 21x21 module grid with finder squares, drawn as inline
-// SVG. It is a decorative code visual for this demo build — no external
-// QR service is called and it is not a scannable IATA barcode.
-function QrStyleCode({ seed }: { seed: string }) {
-  const size = 21;
-  let h = 2166136261;
-  const next = () => {
-    h ^= h << 13;
-    h ^= h >>> 17;
-    h ^= h << 5;
-    h >>>= 0;
-    return h / 4294967295;
-  };
-  for (let i = 0; i < seed.length; i++) {
-    h ^= seed.charCodeAt(i) * (i + 1);
-    next();
-  }
-  const inFinder = (x: number, y: number) =>
-    (x < 8 && y < 8) || (x >= size - 8 && y < 8) || (x < 8 && y >= size - 8);
-  const finderOn = (x: number, y: number) => {
-    const lx = x >= size - 8 ? x - (size - 7) : x;
-    const ly = y >= size - 8 ? y - (size - 7) : y;
-    const border = lx === 0 || ly === 0 || lx === 6 || ly === 6;
-    const core = lx >= 2 && lx <= 4 && ly >= 2 && ly <= 4;
-    return border || core;
-  };
-  const cells = [];
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const on = inFinder(x, y) ? finderOn(x, y) : next() > 0.52;
-      if (on) cells.push(<rect key={`${x}-${y}`} x={x} y={y} width={1} height={1} />);
-    }
-  }
-  return (
-    <svg className="bp-qr" width={104} height={104} viewBox={`0 0 ${size} ${size}`} fill="#12212f" aria-label="Boarding pass code" role="img">
-      {cells}
-    </svg>
-  );
-}
+// Phase 5 — per-traveller boarding pass. The QR image is a real,
+// scannable code rendered server-side from the pass's signed
+// verification payload (see /api/bookings/:ref/passengers/:id/
+// boarding-pass); gate staff verify the same payload when it is
+// scanned. The Phase 3 decorative SVG is gone.
+function BoardingPassCard({ booking, pass }: { booking: Booking; pass: BoardingPass }) {
+  const [qrImage, setQrImage] = useState<string | null>(pass.qrImage ?? null);
+  const passengerId = pass.passenger?.id;
+  useEffect(() => {
+    if (qrImage || !passengerId) return;
+    let live = true;
+    fetchBoardingPass(booking.reference, passengerId)
+      .then((full) => {
+        if (live) setQrImage(full.qrImage ?? null);
+      })
+      .catch(() => {
+        /* the ticket number below still identifies the pass */
+      });
+    return () => {
+      live = false;
+    };
+  }, [booking.reference, passengerId, qrImage]);
 
-function BoardingPass({ booking }: { booking: Booking }) {
-  const f = booking.flight;
-  const ci = booking.checkIn!;
+  const f = pass.flight;
   return (
     <div className="boarding-pass">
       <div className="boarding-pass-main">
@@ -79,7 +62,9 @@ function BoardingPass({ booking }: { booking: Booking }) {
           <div>
             <div className="bp-label">Passenger</div>
             <div className="bp-value">
-              {booking.passenger.lastName.toUpperCase()}/{booking.passenger.firstName.toUpperCase()}
+              {pass.passenger
+                ? `${pass.passenger.lastName.toUpperCase()}/${pass.passenger.firstName.toUpperCase()}`
+                : "—"}
             </div>
           </div>
           <div>
@@ -92,29 +77,36 @@ function BoardingPass({ booking }: { booking: Booking }) {
           </div>
           <div>
             <div className="bp-label">Boards</div>
-            <div className="bp-value">{formatTime(ci.boardingAt)}</div>
+            <div className="bp-value">{formatTime(pass.boardingAt)}</div>
           </div>
           <div>
             <div className="bp-label">Departs</div>
             <div className="bp-value">{formatTime(f.departureAt)}</div>
           </div>
           <div>
-            <div className="bp-label">Booking ref</div>
-            <div className="bp-value">{booking.reference}</div>
+            <div className="bp-label">Ticket</div>
+            <div className="bp-value">{pass.ticketNumber ?? "—"}</div>
           </div>
         </div>
       </div>
       <div className="boarding-pass-stub">
         <div>
           <div className="bp-label" style={{ fontSize: "0.72rem", textTransform: "uppercase", letterSpacing: "0.08em", color: "var(--muted)" }}>Seat</div>
-          <div className="bp-seat">{ci.seat}</div>
+          <div className="bp-seat">{pass.seat ?? "Lap"}</div>
         </div>
         <div>
           <div className="bp-label" style={{ fontSize: "0.72rem", textTransform: "uppercase", letterSpacing: "0.08em", color: "var(--muted)" }}>Gate</div>
-          <div className="bp-value" style={{ fontWeight: 800, fontSize: "1.15rem" }}>{ci.gate}</div>
+          <div className="bp-value" style={{ fontWeight: 800, fontSize: "1.15rem" }}>{pass.gate}</div>
         </div>
-        <QrStyleCode seed={`${booking.reference}:${ci.seat}`} />
-        <span style={{ fontSize: "0.72rem", color: "var(--muted)" }}>Checked in ✓</span>
+        {qrImage ? (
+          // eslint-disable-next-line @next/next/no-img-element
+          <img className="bp-qr" width={104} height={104} src={qrImage} alt="Boarding pass QR code — present at the gate" />
+        ) : (
+          <span style={{ fontSize: "0.72rem", color: "var(--muted)" }}>QR loading…</span>
+        )}
+        <span style={{ fontSize: "0.72rem", color: "var(--muted)" }}>
+          {pass.boardedAt ? `Boarded ✓ ${formatTime(pass.boardedAt)}` : "Checked in ✓"}
+        </span>
       </div>
     </div>
   );
@@ -178,7 +170,29 @@ export default function ManagePage() {
     try {
       const data = await api<Booking>(`/api/bookings/${booking.reference}/check-in`, { method: "POST" });
       setBooking(data);
-      setNotice(`You're checked in — seat ${data.checkIn?.seat}, gate ${data.checkIn?.gate}. Your boarding pass is below.`);
+      setNotice(`You're checked in — seat ${data.checkIn?.seat}, gate ${data.checkIn?.gate}. Your boarding passes are below.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Check-in failed. Please try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Phase 5 — check in a single traveller; the response carries the
+  // refreshed booking (with the new pass in boardingPasses).
+  async function checkInPassenger(passengerId: string, firstName: string) {
+    if (!booking) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const data = await api<{ boardingPass: BoardingPass; booking: Booking }>(
+        `/api/bookings/${booking.reference}/passengers/${passengerId}/check-in`,
+        { method: "POST" },
+      );
+      setBooking(data.booking);
+      setNotice(
+        `${firstName} is checked in — seat ${data.boardingPass.seat ?? "lap infant"}, gate ${data.boardingPass.gate}.`,
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : "Check-in failed. Please try again.");
     } finally {
@@ -388,6 +402,35 @@ export default function ManagePage() {
                 "—"
               )}
             </dd>
+            {booking.tickets && booking.tickets.length > 0 && (
+              <>
+                <dt>E-tickets</dt>
+                <dd>
+                  <ul style={{ margin: 0, paddingLeft: "1.1rem" }}>
+                    {booking.tickets.map((t) => (
+                      <li key={t.ticketNumber}>
+                        <strong>{t.ticketNumber}</strong>
+                        {t.passenger ? ` — ${t.passenger.firstName} ${t.passenger.lastName}` : ""} ·{" "}
+                        {formatMoney(t.fare.amount, t.fare.currency)} ·{" "}
+                        {t.status === "VOID" ? (
+                          <span className="badge badge-red">VOID</span>
+                        ) : t.validForTravel ? (
+                          <span className="badge badge-green">Valid for travel</span>
+                        ) : (
+                          <span className="badge badge-amber">Payment not collected — stub</span>
+                        )}{" "}
+                        <a className="linklike" href={ticketPdfUrl(t.ticketNumber)}>
+                          Download PDF
+                        </a>
+                      </li>
+                    ))}
+                  </ul>
+                  <span style={{ color: "var(--muted)", fontSize: "0.85rem" }}>
+                    {booking.tickets[0]?.validityNote}
+                  </span>
+                </dd>
+              </>
+            )}
             <dt>Booked on</dt>
             <dd>{formatDate(booking.createdAt)}</dd>
             {booking.checkIn && (
@@ -402,20 +445,56 @@ export default function ManagePage() {
             )}
           </dl>
 
-          {booking.status === "CONFIRMED" && (
+          {(booking.status === "CONFIRMED" || booking.status === "CHECKED_IN") && (
             <div style={{ marginTop: "1.2rem" }}>
-              <button type="button" className="btn btn-primary" onClick={checkIn} disabled={busy}>
-                {busy ? "Checking in…" : "Check in online"}
-              </button>
-              <p style={{ color: "var(--muted)", fontSize: "0.88rem", marginTop: "0.55rem" }}>
-                Online check-in is open from booking until departure in this demo. Seats you picked
-                at booking are kept; any traveller without one is assigned a seat in your cabin
-                class, and your boarding pass is issued right away.
+              <h3 style={{ margin: "0 0 0.4rem" }}>Check-in &amp; boarding passes</h3>
+              <p style={{ color: "var(--muted)", fontSize: "0.88rem", marginTop: 0 }}>
+                {booking.checkInWindow?.state === "NOT_OPEN" &&
+                  `Online check-in opens ${formatDate(booking.checkInWindow.opensAt)} at ${formatTime(booking.checkInWindow.opensAt)} — 48 hours before departure — and closes 60 minutes before the flight.`}
+                {booking.checkInWindow?.state === "OPEN" &&
+                  `Online check-in is open now and closes ${formatTime(booking.checkInWindow.closesAt)}. Seats picked at booking are kept; a traveller without one is assigned a seat in your cabin class.`}
+                {booking.checkInWindow?.state === "CLOSED" &&
+                  "Online check-in has closed for this flight (it closes 60 minutes before departure). Please check in at the airport."}
+                {!booking.checkInWindow && "Each traveller checks in individually and gets their own boarding pass."}
               </p>
+              <ul style={{ margin: "0.4rem 0 0", paddingLeft: "1.1rem" }}>
+                {booking.passengers.map((p) => {
+                  const pass = booking.boardingPasses?.find((bp) => bp.passenger?.id === p.id);
+                  return (
+                    <li key={p.id} style={{ marginBottom: "0.35rem" }}>
+                      {p.firstName} {p.lastName} —{" "}
+                      {pass ? (
+                        <>
+                          checked in · Seat {pass.seat ?? "lap infant"} · Gate {pass.gate}
+                          {pass.boardedAt ? " · Boarded" : ""}
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          disabled={busy || booking.checkInWindow?.open === false}
+                          onClick={() => void checkInPassenger(p.id, p.firstName)}
+                        >
+                          Check in {p.firstName}
+                        </button>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+              {booking.passengers.length > 1 &&
+                booking.status === "CONFIRMED" &&
+                booking.checkInWindow?.open !== false && (
+                  <button type="button" className="btn btn-primary" onClick={checkIn} disabled={busy} style={{ marginTop: "0.6rem" }}>
+                    {busy ? "Checking in…" : "Check in everyone"}
+                  </button>
+                )}
             </div>
           )}
 
-          {booking.checkIn && booking.status === "CHECKED_IN" && <BoardingPass booking={booking} />}
+          {booking.boardingPasses?.map((pass) => (
+            <BoardingPassCard key={pass.id} booking={booking} pass={pass} />
+          ))}
 
           {booking.status === "CONFIRMED" && (
             <div style={{ marginTop: "1.2rem" }}>

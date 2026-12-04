@@ -156,9 +156,29 @@ describe("admin protection", () => {
   });
 });
 
+
+// Phase 5: check-in enforces the production window (opens 48 hours
+// before departure), so the check-in suite books a flight departing
+// tomorrow — inside the window — rather than the +7d flight.
+async function nearFlightId(): Promise<string> {
+  const res = await request(app)
+    .get("/api/flights/search")
+    .query({ origin: "LOS", destination: "ABV", date: dateStr(1) });
+  return res.body.outbound[0].id;
+}
+
+async function nearBooking(email = "guest@example.com") {
+  const flightId = await nearFlightId();
+  const created = await request(app)
+    .post("/api/bookings")
+    .send({ flightId, seats: 1, passenger: { firstName: "Guest", lastName: "Flyer", email } });
+  expect(created.status).toBe(201);
+  return created.body;
+}
+
 describe("online check-in", () => {
   it("checks in a guest booking by reference and assigns a seat + gate", async () => {
-    const booking = await guestBooking();
+    const booking = await nearBooking();
     const res = await request(app).post(`/api/bookings/${booking.reference}/check-in`);
     expect(res.status).toBe(200);
     expect(res.body.status).toBe("CHECKED_IN");
@@ -169,7 +189,7 @@ describe("online check-in", () => {
   });
 
   it("rejects a duplicate check-in with 409", async () => {
-    const booking = await guestBooking();
+    const booking = await nearBooking();
     await request(app).post(`/api/bookings/${booking.reference}/check-in`);
     const again = await request(app).post(`/api/bookings/${booking.reference}/check-in`);
     expect(again.status).toBe(409);
@@ -177,15 +197,15 @@ describe("online check-in", () => {
   });
 
   it("assigns different seats to different bookings on the same flight", async () => {
-    const a = await guestBooking("a@example.com");
-    const b = await guestBooking("b@example.com");
+    const a = await nearBooking("a@example.com");
+    const b = await nearBooking("b@example.com");
     const ra = await request(app).post(`/api/bookings/${a.reference}/check-in`);
     const rb = await request(app).post(`/api/bookings/${b.reference}/check-in`);
     expect(ra.body.checkIn.seat).not.toBe(rb.body.checkIn.seat);
   });
 
   it("rejects check-in for a cancelled booking and for an unknown reference", async () => {
-    const booking = await guestBooking();
+    const booking = await nearBooking();
     await request(app).post(`/api/bookings/${booking.reference}/cancel`);
     const res = await request(app).post(`/api/bookings/${booking.reference}/check-in`);
     expect(res.status).toBe(409);
@@ -196,7 +216,7 @@ describe("online check-in", () => {
   });
 
   it("cancelling a checked-in booking cancels the check-in and releases the seat", async () => {
-    const booking = await guestBooking();
+    const booking = await nearBooking();
     const checked = await request(app).post(`/api/bookings/${booking.reference}/check-in`);
     const seat = checked.body.checkIn.seat;
 
@@ -206,7 +226,7 @@ describe("online check-in", () => {
     expect(cancelled.body.checkIn).toBeNull();
 
     // A later booking can now be given the same seat again (pool released).
-    const next = await guestBooking("next@example.com");
+    const next = await nearBooking("next@example.com");
     // Force the same starting offset path is not deterministic across
     // references, so simply assert check-in still works after release.
     const reChecked = await request(app).post(`/api/bookings/${next.reference}/check-in`);

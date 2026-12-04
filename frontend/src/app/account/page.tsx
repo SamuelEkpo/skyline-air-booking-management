@@ -10,6 +10,7 @@ import {
   formatMoney,
   getToken,
   setToken,
+  ticketPdfUrl,
 } from "../../lib/api";
 
 // Phase 3 — passenger accounts: register / sign in, and "My bookings".
@@ -23,6 +24,9 @@ export default function AccountPage() {
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // Phase 5 — profile self-update (PATCH /api/auth/me).
+  const [profile, setProfile] = useState({ firstName: "", lastName: "", phone: "" });
+  const [profileNotice, setProfileNotice] = useState<string | null>(null);
 
   const loadBookings = useCallback(async () => {
     try {
@@ -42,6 +46,11 @@ export default function AccountPage() {
       try {
         const data = await api<{ user: AuthUser }>("/api/auth/me");
         setUser(data.user);
+        setProfile({
+          firstName: data.user.firstName,
+          lastName: data.user.lastName,
+          phone: data.user.phone ?? "",
+        });
         await loadBookings();
       } catch {
         setToken(null);
@@ -79,6 +88,29 @@ export default function AccountPage() {
     setToken(null);
     setUser(null);
     setBookings([]);
+  }
+
+  async function saveProfile(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    setProfileNotice(null);
+    try {
+      const data = await api<{ user: AuthUser }>("/api/auth/me", {
+        method: "PATCH",
+        body: JSON.stringify({
+          firstName: profile.firstName,
+          lastName: profile.lastName,
+          phone: profile.phone || null,
+        }),
+      });
+      setUser(data.user);
+      setProfileNotice("Profile saved.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not save your profile.");
+    } finally {
+      setBusy(false);
+    }
   }
 
   if (loading) {
@@ -192,6 +224,51 @@ export default function AccountPage() {
         </button>
       </div>
 
+      <form className="panel" style={{ marginTop: "1rem" }} onSubmit={saveProfile}>
+        <h2 style={{ marginTop: 0 }}>Profile</h2>
+        <div className="form-grid">
+          <label className="field">
+            First name
+            <input
+              value={profile.firstName}
+              onChange={(e) => setProfile({ ...profile, firstName: e.target.value })}
+              required
+              autoComplete="given-name"
+            />
+          </label>
+          <label className="field">
+            Last name
+            <input
+              value={profile.lastName}
+              onChange={(e) => setProfile({ ...profile, lastName: e.target.value })}
+              required
+              autoComplete="family-name"
+            />
+          </label>
+          <label className="field">
+            Phone
+            <input
+              value={profile.phone}
+              onChange={(e) => setProfile({ ...profile, phone: e.target.value })}
+              autoComplete="tel"
+              placeholder="+234…"
+            />
+          </label>
+        </div>
+        <p style={{ color: "var(--muted)", fontSize: "0.88rem" }}>
+          Your email ({user.email}) is your account identity and can&apos;t be changed here.
+        </p>
+        {error && <div className="error-box">{error}</div>}
+        {profileNotice && (
+          <div className="notice notice-sky" role="status">
+            {profileNotice}
+          </div>
+        )}
+        <button type="submit" className="btn btn-primary" disabled={busy}>
+          {busy ? "Saving…" : "Save profile"}
+        </button>
+      </form>
+
       {bookings.length === 0 && (
         <div className="empty-state">
           No bookings on this account yet. <Link href="/">Search for a flight</Link> — bookings you make
@@ -225,6 +302,35 @@ export default function AccountPage() {
             {b.seats === 1 ? "" : "s"} · {formatMoney(b.totalAmount, b.currency)}
             {b.checkIn ? ` · Seat ${b.checkIn.seat} · Gate ${b.checkIn.gate}` : ""}
           </p>
+          {b.tickets && b.tickets.length > 0 && (
+            <div style={{ marginTop: "0.7rem" }}>
+              <strong style={{ fontSize: "0.92rem" }}>Tickets &amp; boarding passes</strong>
+              <ul style={{ margin: "0.35rem 0 0", paddingLeft: "1.1rem" }}>
+                {b.tickets.map((t) => {
+                  const pass = b.boardingPasses?.find((bp) => bp.ticketNumber === t.ticketNumber);
+                  return (
+                    <li key={t.ticketNumber}>
+                      {t.ticketNumber}
+                      {t.passenger ? ` — ${t.passenger.firstName} ${t.passenger.lastName}` : ""} ·{" "}
+                      {t.status === "VOID" ? (
+                        <span className="badge badge-red">VOID</span>
+                      ) : t.validForTravel ? (
+                        <span className="badge badge-green">Valid for travel</span>
+                      ) : (
+                        <span className="badge badge-amber">Payment not collected — stub</span>
+                      )}
+                      {pass
+                        ? ` · Boarding pass: seat ${pass.seat ?? "lap infant"}, gate ${pass.gate}${pass.boardedAt ? " · Boarded" : ""}`
+                        : ""}{" "}
+                      <a className="linklike" href={ticketPdfUrl(t.ticketNumber)}>
+                        PDF
+                      </a>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
           <p style={{ margin: "0.7rem 0 0" }}>
             <Link className="linklike" href={`/manage?ref=${b.reference}`}>
               {b.status === "CHECKED_IN" ? "View boarding pass →" : "Manage / check in →"}

@@ -64,8 +64,11 @@ async function createSmallFlight(totalSeats: number, price = 50000): Promise<any
     airline: "Skyline Air",
     origin: "LOS",
     destination: "ABV",
-    departureAt: at(20, 8).toISOString(),
-    arrivalAt: at(20, 9, 10).toISOString(),
+    // Phase 5: departs tomorrow at 08:00 so the flight sits inside
+    // the production check-in window (opens 48h before departure)
+    // for this suite's check-in tests.
+    departureAt: at(1, 8).toISOString(),
+    arrivalAt: at(1, 9, 10).toISOString(),
     price,
     currency: "NGN",
     totalSeats,
@@ -531,8 +534,14 @@ describe("booking modification", () => {
     expect(modCancelled.status).toBe(409);
     expect(modCancelled.body.error.code).toBe("NOT_MODIFIABLE");
 
-    const checkedBooking = await bookOn(a.id, "mod6@example.com");
-    await request(app).post(`/api/bookings/${checkedBooking.reference}/check-in`);
+    // Phase 5: the checked-in leg books a flight inside the
+    // production check-in window (createSmallFlight departs tomorrow);
+    // the seeded +7d flight is outside it now.
+    const soon = await createSmallFlight(60);
+    const checkedBooking = await bookOn(soon.id, "mod6@example.com");
+    const checkedIn = await request(app).post(`/api/bookings/${checkedBooking.reference}/check-in`);
+    expect(checkedIn.status).toBe(200);
+    expect(checkedIn.body.status).toBe("CHECKED_IN");
     const modChecked = await request(app)
       .post(`/api/bookings/${checkedBooking.reference}/modify`)
       .send({ flightId: b.id });

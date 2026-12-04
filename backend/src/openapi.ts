@@ -117,9 +117,26 @@ export const ROUTES: RouteDoc[] = [
     },
   },
   {
-    method: "get", path: "/api/auth/me", tag: "Auth", summary: "Current account from the bearer token",
+    method: "get", path: "/api/auth/me", tag: "Auth", summary: "Current account from the bearer token (Phase 5: includes the profile phone number)",
     security: bearer,
     responses: { "200": json({ type: "object", properties: { user: ref("User") } }), "401": errorResponse("Sign-in required") },
+  },
+  {
+    method: "patch", path: "/api/auth/me", tag: "Auth",
+    summary: "Profile self-update (Phase 5): the signed-in passenger updates their own firstName, lastName and phone. Email (the account identity) and role are not changeable here.",
+    security: bearer,
+    requestBody: body({
+      type: "object",
+      properties: {
+        firstName: { type: "string" }, lastName: { type: "string" },
+        phone: { type: "string", nullable: true },
+      },
+    }),
+    responses: {
+      "200": json({ type: "object", properties: { user: ref("User") } }),
+      "400": errorResponse("Validation error"),
+      "401": errorResponse("Sign-in required"),
+    },
   },
   {
     method: "get", path: "/api/auth/bookings", tag: "Auth", summary: "Bookings belonging to the signed-in account",
@@ -267,12 +284,107 @@ export const ROUTES: RouteDoc[] = [
   },
   {
     method: "post", path: "/api/bookings/{reference}/check-in", tag: "Bookings",
-    summary: "Online check-in: travellers keep seats selected at booking; unseated travellers are assigned a seat inside their booked cabin class. Returns boarding-pass data (lead traveller's seat).",
+    summary: "Online check-in for every traveller on the booking who has not yet checked in (Phase 5): each receives a BoardingPass with a signed QR payload; travellers keep seats selected at booking and unseated travellers are assigned a seat inside their booked cabin class. Production window: opens 48h before departure, closes 60 minutes before (CHECK_IN_NOT_OPEN / CHECK_IN_CLOSED). The booking flips to CHECKED_IN when every seated traveller holds a pass.",
     parameters: [{ name: "reference", in: "path", required: true, schema: { type: "string" } }],
     responses: {
       "200": json(ref("Booking")),
       "404": errorResponse("Booking not found"),
-      "409": errorResponse("Already checked in, not checkable, flight departed, or no seats"),
+      "409": errorResponse("Already checked in, not checkable, check-in window not open or closed, flight departed, or no seats"),
+    },
+  },
+  {
+    method: "post", path: "/api/bookings/{reference}/passengers/{passengerId}/check-in", tag: "Bookings",
+    summary: "Per-passenger check-in (Phase 5): one traveller checks in and receives their own boarding pass (with the signed QR payload). Same production window as booking check-in.",
+    parameters: [
+      { name: "reference", in: "path", required: true, schema: { type: "string" } },
+      { name: "passengerId", in: "path", required: true, schema: { type: "string" } },
+    ],
+    responses: {
+      "201": json({ type: "object", properties: { boardingPass: ref("BoardingPass"), booking: ref("Booking") } }, "Created"),
+      "404": errorResponse("Booking or traveller not found"),
+      "409": errorResponse("Already checked in for this traveller, not checkable, or check-in window not open or closed"),
+    },
+  },
+  {
+    method: "get", path: "/api/bookings/{reference}/passengers/{passengerId}/boarding-pass", tag: "Bookings",
+    summary: "One traveller's boarding pass, including qrImage — a data-URL rendering of the signed QR payload (a real, scannable QR code).",
+    parameters: [
+      { name: "reference", in: "path", required: true, schema: { type: "string" } },
+      { name: "passengerId", in: "path", required: true, schema: { type: "string" } },
+    ],
+    responses: {
+      "200": json({ type: "object", properties: { boardingPass: { allOf: [ref("BoardingPass")], type: "object", properties: { qrImage: { type: "string", description: "data:image/png;base64 rendering of qrPayload" } } } } }),
+      "404": errorResponse("Booking or traveller not found, or the traveller has not checked in"),
+    },
+  },
+  {
+    method: "get", path: "/api/bookings/{reference}/tickets", tag: "Tickets",
+    summary: "All e-tickets for a booking (Phase 5, Module E): one per traveller, issued when the booking was confirmed. Ticket validity reflects the payment state — payments are a stub in this build, so validForTravel is false until a real payment is PAID (Phase 6).",
+    parameters: [{ name: "reference", in: "path", required: true, schema: { type: "string" } }],
+    responses: {
+      "200": json({ type: "object", properties: { tickets: { type: "array", items: ref("Ticket") } } }),
+      "404": errorResponse("Booking not found"),
+    },
+  },
+  {
+    method: "get", path: "/api/tickets/{ticketNumber}", tag: "Tickets",
+    summary: "One e-ticket by its TKT-XXXXXXXX number, with full derived content (passenger, flight, route, times, class, seat, fare, payment state).",
+    parameters: [{ name: "ticketNumber", in: "path", required: true, schema: { type: "string" } }],
+    responses: {
+      "200": json({ type: "object", properties: { ticket: ref("Ticket") } }),
+      "404": errorResponse("Ticket not found"),
+    },
+  },
+  {
+    method: "get", path: "/api/tickets/{ticketNumber}/pdf", tag: "Tickets",
+    summary: "Downloadable PDF e-ticket for one ticket (generated on demand; the boarding-pass QR is embedded once the traveller has checked in).",
+    parameters: [{ name: "ticketNumber", in: "path", required: true, schema: { type: "string" } }],
+    responses: {
+      "200": { description: "PDF document", content: { "application/pdf": { schema: { type: "string", format: "binary" } } } },
+      "404": errorResponse("Ticket not found"),
+    },
+  },
+  {
+    method: "post", path: "/api/admin/boarding/validate", tag: "Boarding",
+    summary: "Staff boarding validation (permission boarding:validate; audit-logged): accepts the scanned QR payload (signature-verified) or ticketNumber + reference, marks the pass boarded exactly once, and rejects a second validation with 409 ALREADY_BOARDED. Void tickets are rejected with 409 TICKET_VOID.",
+    security: adminAccess,
+    requestBody: body({
+      type: "object",
+      properties: {
+        payload: { type: "string", description: "The scanned QR content (signed token)" },
+        ticketNumber: { type: "string" },
+        reference: { type: "string", description: "Booking reference, required with ticketNumber" },
+      },
+    }),
+    responses: {
+      "200": json({ type: "object", properties: { validated: { type: "boolean" }, boardingPass: ref("BoardingPass") } }),
+      "400": errorResponse("Missing input, unverifiable QR, or ticket/reference mismatch"),
+      "401": errorResponse("Admin key or authorized staff sign-in required"),
+      "403": errorResponse("Permission denied"),
+      "404": errorResponse("Ticket or boarding pass not found, or traveller not checked in"),
+      "409": errorResponse("Already boarded, or ticket void"),
+    },
+  },
+  {
+    method: "get", path: "/api/admin/flights/{id}/boarding", tag: "Boarding",
+    summary: "Staff monitoring list for one flight (permission boarding:validate; audit-logged): every boarding pass issued for the flight with boarded state, plus checked-in/boarded counts.",
+    security: adminAccess,
+    parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+    responses: {
+      "200": json({ type: "object", properties: { flight: { type: "object" }, counts: { type: "object", properties: { checkedIn: { type: "integer" }, boarded: { type: "integer" } } }, boardingPasses: { type: "array", items: ref("BoardingPass") } } }),
+      "401": errorResponse("Admin key or authorized staff sign-in required"),
+      "403": errorResponse("Permission denied"),
+      "404": errorResponse("Flight not found"),
+    },
+  },
+  {
+    method: "get", path: "/api/admin/tickets", tag: "Tickets",
+    summary: "Admin ticket search (permission tickets:read; audit-logged): by ticket number, booking reference, passenger name or booker email.",
+    security: adminAccess, parameters: [qParam, limitParam],
+    responses: {
+      "200": json({ type: "object", properties: { tickets: { type: "array", items: ref("Ticket") } } }),
+      "401": errorResponse("Admin key or authorized staff sign-in required"),
+      "403": errorResponse("Permission denied"),
     },
   },
   {
@@ -698,6 +810,16 @@ const schemas = {
         type: "object",
         properties: { firstName: { type: "string" }, lastName: { type: "string" }, email: { type: "string" } },
       },
+      checkInWindow: {
+        type: "object",
+        description: "Phase 5 production check-in window for this booking's flight (opens 48h before departure, closes 60 minutes before; env-tunable).",
+        properties: {
+          opensAt: { type: "string", format: "date-time" }, closesAt: { type: "string", format: "date-time" },
+          open: { type: "boolean" }, state: { type: "string", enum: ["NOT_OPEN", "OPEN", "CLOSED"] },
+        },
+      },
+      tickets: { type: "array", items: ref("Ticket"), description: "Phase 5: one e-ticket per traveller" },
+      boardingPasses: { type: "array", items: ref("BoardingPass"), description: "Phase 5: boarding passes for travellers who have checked in" },
       flight: ref("Flight"),
       payment: {
         nullable: true,
@@ -709,6 +831,75 @@ const schemas = {
         },
       },
       createdAt: { type: "string", format: "date-time" },
+    },
+  },
+  Ticket: {
+    type: "object",
+    description: "Phase 5 e-ticket (Module E): one per traveller, issued on booking confirmation. Content is derived from the booking at read time; validForTravel follows the spec rule (confirmed AND payment PAID) and is false while payments are the Phase 6 stub.",
+    properties: {
+      ticketNumber: { type: "string", description: "TKT-XXXXXXXX, unique" },
+      status: { type: "string", enum: ["ISSUED", "VOID"] },
+      issuedAt: { type: "string", format: "date-time" },
+      voidedAt: { type: "string", format: "date-time", nullable: true },
+      bookingReference: { type: "string" },
+      bookingStatus: { type: "string" },
+      passenger: {
+        type: "object",
+        properties: {
+          id: { type: "string" }, firstName: { type: "string" }, lastName: { type: "string" },
+          type: { type: "string", enum: ["ADULT", "CHILD", "INFANT"] },
+        },
+      },
+      fareClass: { type: "string" },
+      seat: { type: "string", nullable: true },
+      fare: { type: "object", properties: { amount: { type: "string" }, currency: { type: "string" } } },
+      flight: {
+        type: "object",
+        properties: {
+          flightNumber: { type: "string" }, airline: { type: "string" },
+          origin: { type: "string" }, destination: { type: "string" },
+          departureAt: { type: "string", format: "date-time" }, arrivalAt: { type: "string", format: "date-time" },
+        },
+      },
+      payment: {
+        type: "object",
+        description: "Payment state of the booking. Stub in this build: status PENDING, collected false until a real payment is PAID (Phase 6).",
+        properties: { status: { type: "string", nullable: true }, provider: { type: "string", nullable: true }, collected: { type: "boolean" } },
+      },
+      validForTravel: { type: "boolean" },
+      validityNote: { type: "string" },
+    },
+  },
+  BoardingPass: {
+    type: "object",
+    description: "Phase 5 boarding pass (Module F): one per checked-in traveller. qrPayload is the signed token the QR code encodes; staff verify it at POST /api/admin/boarding/validate, which sets boardedAt exactly once.",
+    properties: {
+      id: { type: "string" },
+      ticketNumber: { type: "string" },
+      bookingReference: { type: "string" },
+      passenger: {
+        type: "object",
+        properties: {
+          id: { type: "string" }, firstName: { type: "string" }, lastName: { type: "string" },
+          type: { type: "string", enum: ["ADULT", "CHILD", "INFANT"] },
+        },
+      },
+      fareClass: { type: "string" },
+      seat: { type: "string", nullable: true, description: "Null for lap infants" },
+      gate: { type: "string" },
+      boardingAt: { type: "string", format: "date-time" },
+      checkedInAt: { type: "string", format: "date-time" },
+      boardedAt: { type: "string", format: "date-time", nullable: true },
+      status: { type: "string", enum: ["CHECKED_IN", "BOARDED"] },
+      flight: {
+        type: "object",
+        properties: {
+          flightNumber: { type: "string" }, airline: { type: "string" },
+          origin: { type: "string" }, destination: { type: "string" },
+          departureAt: { type: "string", format: "date-time" }, arrivalAt: { type: "string", format: "date-time" },
+        },
+      },
+      qrPayload: { type: "string", description: "Signed verification token encoded in the QR code" },
     },
   },
   AdminStats: {

@@ -167,6 +167,66 @@ export type Flight = {
   fareClasses?: FareClassInfo[] | null;
 };
 
+// Phase 5 (ticketing & boarding) — e-tickets and boarding passes.
+// Ticket validity follows the spec rule server-side (confirmed AND
+// payment PAID); while payments are the stub, validForTravel is false
+// and validityNote says why — the UI shows both verbatim.
+export type Ticket = {
+  ticketNumber: string;
+  status: string; // ISSUED | VOID
+  issuedAt: string;
+  voidedAt: string | null;
+  bookingReference: string;
+  bookingStatus: string;
+  passenger: { id: string; firstName: string; lastName: string; type: PassengerType } | null;
+  fareClass: string;
+  seat: string | null;
+  fare: { amount: string; currency: string };
+  flight: {
+    flightNumber: string;
+    airline: string;
+    origin: string;
+    destination: string;
+    departureAt: string;
+    arrivalAt: string;
+  };
+  payment: { status: string | null; provider: string | null; collected: boolean };
+  validForTravel: boolean;
+  validityNote: string;
+};
+
+export type BoardingPass = {
+  id: string;
+  ticketNumber: string | null;
+  bookingReference: string;
+  passenger: { id: string; firstName: string; lastName: string; type: PassengerType } | null;
+  fareClass: string;
+  seat: string | null;
+  gate: string;
+  boardingAt: string;
+  checkedInAt: string;
+  boardedAt: string | null;
+  status: string; // CHECKED_IN | BOARDED
+  flight: {
+    flightNumber: string;
+    airline: string;
+    origin: string;
+    destination: string;
+    departureAt: string;
+    arrivalAt: string;
+  };
+  qrPayload: string;
+  // Present only on the single-pass endpoint response.
+  qrImage?: string;
+};
+
+export type CheckInWindow = {
+  opensAt: string;
+  closesAt: string;
+  open: boolean;
+  state: "NOT_OPEN" | "OPEN" | "CLOSED";
+};
+
 export type Booking = {
   reference: string;
   status: string;
@@ -175,6 +235,10 @@ export type Booking = {
   passengers: BookingPassenger[];
   totalAmount: string;
   currency: string;
+  // Phase 5: production check-in window, e-tickets, boarding passes.
+  checkInWindow?: CheckInWindow;
+  tickets?: Ticket[];
+  boardingPasses?: BoardingPass[];
   passenger: { firstName: string; lastName: string; email: string };
   flight: Flight;
   payment: {
@@ -208,7 +272,26 @@ export type AuthUser = {
   lastName: string;
   email: string;
   role: string;
+  // Phase 5: profile phone (returned by /api/auth/me).
+  phone?: string | null;
 };
+
+// Phase 5: direct download URL for a ticket's PDF e-ticket.
+export function ticketPdfUrl(ticketNumber: string): string {
+  return `${API}/api/tickets/${encodeURIComponent(ticketNumber)}/pdf`;
+}
+
+// Phase 5: fetch one traveller's boarding pass including the QR image
+// (a data URL rendering of the signed payload the QR encodes).
+export async function fetchBoardingPass(
+  reference: string,
+  passengerId: string,
+): Promise<BoardingPass> {
+  const data = await api<{ boardingPass: BoardingPass }>(
+    `/api/bookings/${encodeURIComponent(reference)}/passengers/${encodeURIComponent(passengerId)}/boarding-pass`,
+  );
+  return data.boardingPass;
+}
 
 // --- Phase 3 client session state -----------------------------------------
 // Passenger JWT lives in localStorage (survives restarts); the admin key
