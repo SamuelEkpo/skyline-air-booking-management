@@ -1,11 +1,16 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useState } from "react";
 import {
   AdminFlight,
+  AdminPassenger,
   AdminStats,
   AuditLog,
   Booking,
+  EMPLOYEE_CATEGORIES,
+  EMPLOYEE_STATUSES,
+  Employee,
+  STAFF_ROLES,
   api,
   formatDate,
   formatMoney,
@@ -24,11 +29,49 @@ function statusBadge(status: string) {
   return <span className={`badge ${cls}`}>{status}</span>;
 }
 
+function empStatusBadge(status: string) {
+  const cls = status === "ACTIVE" ? "badge-green" : status === "ON_LEAVE" ? "badge-amber" : "badge-red";
+  return <span className={`badge ${cls}`}>{status}</span>;
+}
+
+const EMPTY_EMP_FORM = {
+  firstName: "",
+  lastName: "",
+  email: "",
+  password: "",
+  phone: "",
+  role: "CHECK_IN_OFFICER",
+  department: "",
+  position: "",
+  category: "GROUND_OPERATIONS",
+  status: "ACTIVE",
+};
+
 export default function AdminPage() {
   const [stats, setStats] = useState<AdminStats | null>(null);
   const [flights, setFlights] = useState<AdminFlight[]>([]);
   const [bookings, setBookings] = useState<Booking[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  // Phase 2 remainder: staff/employees section + passengers section.
+  // Each rides along with its own permission gate (employees:read /
+  // passengers:read), exactly like the audit view: a credential that may
+  // not read a section simply doesn't see it.
+  const [employees, setEmployees] = useState<Employee[]>([]);
+  // True only when the employees read succeeded — the section (and its
+  // create form, which must also work when no staff exist yet) renders
+  // on this, not on the list being non-empty.
+  const [employeesVisible, setEmployeesVisible] = useState(false);
+  const [empWritable, setEmpWritable] = useState(false);
+  const [empForm, setEmpForm] = useState(EMPTY_EMP_FORM);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editForm, setEditForm] = useState({ department: "", position: "", category: "GROUND_OPERATIONS", role: "CHECK_IN_OFFICER", status: "ACTIVE" });
+  const [empBusy, setEmpBusy] = useState(false);
+  const [empNotice, setEmpNotice] = useState<string | null>(null);
+  const [empError, setEmpError] = useState<string | null>(null);
+  const [passengers, setPassengers] = useState<AdminPassenger[]>([]);
+  const [selectedPassenger, setSelectedPassenger] = useState<AdminPassenger | null>(null);
+  const [passengerBookings, setPassengerBookings] = useState<Booking[] | null>(null);
+  const [passengerBookingsError, setPassengerBookingsError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   // Phase 3: the dashboard sits behind the admin key. The key is kept in
@@ -64,6 +107,36 @@ export default function AdminPage() {
       } catch {
         setAuditLogs([]);
       }
+      // Employees (employees:read) and passengers (passengers:read) ride
+      // along under their own gates, like the audit view above.
+      try {
+        const e = await api<{ employees: Employee[] }>("/api/admin/employees?limit=50");
+        setEmployees(e.employees);
+        setEmployeesVisible(true);
+        // Capability probe for employees:write: a POST with an empty
+        // body is stopped by the permission gate (403) before it can
+        // reach validation, and by validation (400) when the permission
+        // IS held — nothing is created either way, so the create/edit
+        // controls below can be hidden when they would only fail.
+        try {
+          await api("/api/admin/employees", { method: "POST", body: JSON.stringify({}) });
+          setEmpWritable(false);
+        } catch (probeErr) {
+          setEmpWritable(
+            !(probeErr instanceof Error && probeErr.message.toLowerCase().includes("permission")),
+          );
+        }
+      } catch {
+        setEmployees([]);
+        setEmployeesVisible(false);
+        setEmpWritable(false);
+      }
+      try {
+        const p = await api<{ passengers: AdminPassenger[] }>("/api/admin/passengers?limit=50");
+        setPassengers(p.passengers);
+      } catch {
+        setPassengers([]);
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : "Could not load dashboard data.";
       if (message.toLowerCase().includes("admin key")) {
@@ -74,6 +147,12 @@ export default function AdminPage() {
         setFlights([]);
         setBookings([]);
         setAuditLogs([]);
+        setEmployees([]);
+        setEmployeesVisible(false);
+        setEmpWritable(false);
+        setPassengers([]);
+        setSelectedPassenger(null);
+        setPassengerBookings(null);
         setError("That admin key was not accepted. Please try again.");
       } else {
         setError(message);
@@ -100,7 +179,88 @@ export default function AdminPage() {
     setFlights([]);
     setBookings([]);
     setAuditLogs([]);
+    setEmployees([]);
+    setEmployeesVisible(false);
+    setEmpWritable(false);
+    setEditingId(null);
+    setEmpNotice(null);
+    setEmpError(null);
+    setPassengers([]);
+    setSelectedPassenger(null);
+    setPassengerBookings(null);
     setLocked(true);
+  }
+
+  async function createEmployee(e: React.FormEvent) {
+    e.preventDefault();
+    setEmpBusy(true);
+    setEmpError(null);
+    setEmpNotice(null);
+    try {
+      const body: Record<string, string> = { ...empForm };
+      if (!body.phone) delete body.phone;
+      const res = await api<{ employee: Employee }>("/api/admin/employees", {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      setEmployees((prev) => [res.employee, ...prev]);
+      setEmpForm(EMPTY_EMP_FORM);
+      setEmpNotice(`Created ${res.employee.employeeId} — ${res.employee.user.firstName} ${res.employee.user.lastName} (${res.employee.user.role}). They can sign in with the password set here.`);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Could not create the staff account.";
+      // A permission refusal means the controls should not have been
+      // offered — hide them, mirroring the gated sections.
+      if (message.toLowerCase().includes("permission")) setEmpWritable(false);
+      setEmpError(message);
+    } finally {
+      setEmpBusy(false);
+    }
+  }
+
+  function startEdit(emp: Employee) {
+    setEditingId(emp.id);
+    setEditForm({
+      department: emp.department,
+      position: emp.position,
+      category: emp.category,
+      role: emp.user.role,
+      status: emp.status,
+    });
+    setEmpError(null);
+    setEmpNotice(null);
+  }
+
+  async function saveEdit(id: string) {
+    setEmpBusy(true);
+    setEmpError(null);
+    setEmpNotice(null);
+    try {
+      const res = await api<{ employee: Employee }>(`/api/admin/employees/${id}`, {
+        method: "PATCH",
+        body: JSON.stringify(editForm),
+      });
+      setEmployees((prev) => prev.map((x) => (x.id === id ? res.employee : x)));
+      setEditingId(null);
+      setEmpNotice(`Updated ${res.employee.employeeId} — ${res.employee.user.firstName} ${res.employee.user.lastName}.`);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Could not update the staff account.";
+      if (message.toLowerCase().includes("permission")) setEmpWritable(false);
+      setEmpError(message);
+    } finally {
+      setEmpBusy(false);
+    }
+  }
+
+  async function viewPassengerBookings(p: AdminPassenger) {
+    setSelectedPassenger(p);
+    setPassengerBookings(null);
+    setPassengerBookingsError(null);
+    try {
+      const res = await api<{ bookings: Booking[] }>(`/api/admin/passengers/${p.id}/bookings`);
+      setPassengerBookings(res.bookings);
+    } catch (err) {
+      setPassengerBookingsError(err instanceof Error ? err.message : "Could not load this passenger's bookings.");
+    }
   }
 
   return (
@@ -319,6 +479,307 @@ export default function AdminPage() {
               ))}
             </tbody>
           </table>
+        </section>
+      )}
+
+      {employeesVisible && (
+        <section className="table-wrap">
+          <h3>Staff / employees ({employees.length})</h3>
+          {empNotice && (
+            <div className="notice notice-sky" style={{ margin: "0 1.2rem 1rem" }}>{empNotice}</div>
+          )}
+          {empError && (
+            <div className="error-box" style={{ margin: "0 1.2rem 1rem" }}>{empError}</div>
+          )}
+          {employees.length === 0 && (
+            <p style={{ padding: "0 1.2rem", color: "var(--muted)" }}>
+              No staff accounts yet{empWritable ? " — create the first one with the form below." : "."}
+            </p>
+          )}
+          <table className="data">
+            <thead>
+              <tr>
+                <th>Employee</th>
+                <th>Name</th>
+                <th>Role</th>
+                <th>Department</th>
+                <th>Position</th>
+                <th>Category</th>
+                <th>Status</th>
+                {empWritable && <th>Actions</th>}
+              </tr>
+            </thead>
+            <tbody>
+              {employees.map((emp) => (
+                <Fragment key={emp.id}>
+                  <tr>
+                    <td>
+                      <strong>{emp.employeeId}</strong>
+                    </td>
+                    <td>
+                      {emp.user.firstName} {emp.user.lastName}
+                      <br />
+                      <span style={{ color: "var(--muted)", fontSize: "0.8rem" }}>{emp.user.email}</span>
+                      {emp.user.phone && (
+                        <>
+                          <br />
+                          <span style={{ color: "var(--muted)", fontSize: "0.8rem" }}>{emp.user.phone}</span>
+                        </>
+                      )}
+                    </td>
+                    <td>{emp.user.role}</td>
+                    <td>{emp.department}</td>
+                    <td>{emp.position}</td>
+                    <td>{emp.category}</td>
+                    <td>{empStatusBadge(emp.status)}</td>
+                    {empWritable && (
+                      <td>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => (editingId === emp.id ? setEditingId(null) : startEdit(emp))}
+                        >
+                          {editingId === emp.id ? "Close" : "Edit"}
+                        </button>
+                      </td>
+                    )}
+                  </tr>
+                  {empWritable && editingId === emp.id && (
+                    <tr key={`${emp.id}-edit`}>
+                      <td colSpan={8}>
+                        <form
+                          className="form-grid"
+                          style={{ padding: "0.6rem 0.2rem" }}
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void saveEdit(emp.id);
+                          }}
+                        >
+                          <label className="field">
+                            Department
+                            <input
+                              value={editForm.department}
+                              onChange={(e) => setEditForm({ ...editForm, department: e.target.value })}
+                              required
+                            />
+                          </label>
+                          <label className="field">
+                            Position
+                            <input
+                              value={editForm.position}
+                              onChange={(e) => setEditForm({ ...editForm, position: e.target.value })}
+                              required
+                            />
+                          </label>
+                          <label className="field">
+                            Role
+                            <select value={editForm.role} onChange={(e) => setEditForm({ ...editForm, role: e.target.value })}>
+                              {STAFF_ROLES.map((r) => (
+                                <option key={r} value={r}>{r}</option>
+                              ))}
+                            </select>
+                          </label>
+                          <label className="field">
+                            Category
+                            <select value={editForm.category} onChange={(e) => setEditForm({ ...editForm, category: e.target.value })}>
+                              {EMPLOYEE_CATEGORIES.map((c) => (
+                                <option key={c} value={c}>{c}</option>
+                              ))}
+                            </select>
+                          </label>
+                          <label className="field">
+                            Status
+                            <select value={editForm.status} onChange={(e) => setEditForm({ ...editForm, status: e.target.value })}>
+                              {EMPLOYEE_STATUSES.map((s) => (
+                                <option key={s} value={s}>{s}</option>
+                              ))}
+                            </select>
+                          </label>
+                          <div style={{ display: "flex", alignItems: "end", gap: "0.5rem" }}>
+                            <button type="submit" className="btn btn-primary btn-sm" disabled={empBusy}>
+                              {empBusy ? "Saving…" : "Save changes"}
+                            </button>
+                            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setEditingId(null)}>
+                              Cancel
+                            </button>
+                          </div>
+                        </form>
+                      </td>
+                    </tr>
+                  )}
+                </Fragment>
+              ))}
+            </tbody>
+          </table>
+          <p style={{ padding: "0 1.2rem 0.8rem", color: "var(--muted)", fontSize: "0.88rem" }}>
+            Staff sign in with their own account — permissions follow their role (Phase 2 RBAC).
+            Only a Super Administrator can create or change a Super Administrator account.
+          </p>
+
+          {empWritable && (
+            <form className="panel" style={{ margin: "0 1.2rem 1.2rem" }} onSubmit={createEmployee}>
+              <h3 style={{ marginTop: 0 }}>Add a staff account</h3>
+              <div className="form-grid">
+                <label className="field">
+                  First name
+                  <input value={empForm.firstName} onChange={(e) => setEmpForm({ ...empForm, firstName: e.target.value })} required autoComplete="off" />
+                </label>
+                <label className="field">
+                  Last name
+                  <input value={empForm.lastName} onChange={(e) => setEmpForm({ ...empForm, lastName: e.target.value })} required autoComplete="off" />
+                </label>
+                <label className="field">
+                  Email
+                  <input type="email" value={empForm.email} onChange={(e) => setEmpForm({ ...empForm, email: e.target.value })} required autoComplete="off" />
+                </label>
+                <label className="field">
+                  Password (min. 8 characters)
+                  <input type="password" value={empForm.password} onChange={(e) => setEmpForm({ ...empForm, password: e.target.value })} required minLength={8} autoComplete="new-password" />
+                </label>
+                <label className="field">
+                  Phone (optional)
+                  <input value={empForm.phone} onChange={(e) => setEmpForm({ ...empForm, phone: e.target.value })} autoComplete="off" />
+                </label>
+                <label className="field">
+                  Role
+                  <select value={empForm.role} onChange={(e) => setEmpForm({ ...empForm, role: e.target.value })}>
+                    {STAFF_ROLES.map((r) => (
+                      <option key={r} value={r}>{r}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="field">
+                  Department
+                  <input value={empForm.department} onChange={(e) => setEmpForm({ ...empForm, department: e.target.value })} required autoComplete="off" />
+                </label>
+                <label className="field">
+                  Position
+                  <input value={empForm.position} onChange={(e) => setEmpForm({ ...empForm, position: e.target.value })} required autoComplete="off" />
+                </label>
+                <label className="field">
+                  Category
+                  <select value={empForm.category} onChange={(e) => setEmpForm({ ...empForm, category: e.target.value })}>
+                    {EMPLOYEE_CATEGORIES.map((c) => (
+                      <option key={c} value={c}>{c}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="field">
+                  Status
+                  <select value={empForm.status} onChange={(e) => setEmpForm({ ...empForm, status: e.target.value })}>
+                    {EMPLOYEE_STATUSES.map((s) => (
+                      <option key={s} value={s}>{s}</option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              <button type="submit" className="btn btn-primary" style={{ marginTop: "1rem" }} disabled={empBusy}>
+                {empBusy ? "Creating…" : "Create staff account"}
+              </button>
+            </form>
+          )}
+        </section>
+      )}
+
+      {passengers.length > 0 && (
+        <section className="table-wrap">
+          <h3>Passengers ({passengers.length})</h3>
+          <table className="data">
+            <thead>
+              <tr>
+                <th>Passenger</th>
+                <th>Phone</th>
+                <th>Bookings</th>
+                <th>Account</th>
+                <th>Joined</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {passengers.map((p) => (
+                <tr key={p.id}>
+                  <td>
+                    {p.firstName} {p.lastName}
+                    <br />
+                    <span style={{ color: "var(--muted)", fontSize: "0.8rem" }}>{p.email}</span>
+                  </td>
+                  <td>{p.phone ?? "—"}</td>
+                  <td>{p.bookingsCount}</td>
+                  <td>{p.hasAccount ? "Registered" : "Guest"}</td>
+                  <td>{formatDate(p.createdAt)}</td>
+                  <td>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => void viewPassengerBookings(p)}
+                    >
+                      {selectedPassenger?.id === p.id ? "Reload bookings" : "View bookings"}
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+
+          {selectedPassenger && (
+            <div style={{ padding: "0 1.2rem 1rem" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", flexWrap: "wrap", gap: "0.5rem" }}>
+                <h4 style={{ margin: "0.4rem 0" }}>
+                  Bookings — {selectedPassenger.firstName} {selectedPassenger.lastName}
+                  <span style={{ color: "var(--muted)", fontWeight: 400 }}> ({selectedPassenger.email})</span>
+                </h4>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => {
+                    setSelectedPassenger(null);
+                    setPassengerBookings(null);
+                    setPassengerBookingsError(null);
+                  }}
+                >
+                  Close
+                </button>
+              </div>
+              {passengerBookingsError && <div className="error-box">{passengerBookingsError}</div>}
+              {passengerBookings === null && !passengerBookingsError && <div className="skeleton" />}
+              {passengerBookings !== null && passengerBookings.length === 0 && (
+                <div className="empty-state">This passenger has no bookings yet.</div>
+              )}
+              {passengerBookings !== null && passengerBookings.length > 0 && (
+                <table className="data">
+                  <thead>
+                    <tr>
+                      <th>Reference</th>
+                      <th>Flight</th>
+                      <th>Date</th>
+                      <th>Seats</th>
+                      <th>Total</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {passengerBookings.map((b) => (
+                      <tr key={b.reference}>
+                        <td>
+                          <strong>{b.reference}</strong>
+                        </td>
+                        <td>
+                          {b.flight.flightNumber} · {b.flight.origin} → {b.flight.destination}
+                        </td>
+                        <td>{formatDate(b.flight.departureAt)}</td>
+                        <td>{b.seats}</td>
+                        <td>{formatMoney(b.totalAmount, b.currency)}</td>
+                        <td>{statusBadge(b.status)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          )}
+          <p style={{ padding: "0 1.2rem 0.8rem", color: "var(--muted)", fontSize: "0.88rem" }}>
+            Viewing a passenger&apos;s bookings is permission-gated (passengers:read) and recorded in the audit log.
+          </p>
         </section>
       )}
 

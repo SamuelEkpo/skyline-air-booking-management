@@ -229,6 +229,18 @@ export const ROUTES: RouteDoc[] = [
     responses: { "200": json({ type: "object", properties: { passengers: { type: "array", items: ref("Passenger") } } }), "401": errorResponse("Admin key or authorized staff sign-in required"), "403": errorResponse("Permission denied") },
   },
   {
+    method: "get", path: "/api/admin/passengers/{id}/bookings", tag: "Admin",
+    summary: "One passenger's bookings, newest first (permission passengers:read; the read is audit-logged; password hashes are never returned)",
+    security: adminAccess,
+    parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+    responses: {
+      "200": json({ type: "object", properties: { passenger: ref("Passenger"), bookings: { type: "array", items: ref("Booking") } } }),
+      "401": errorResponse("Admin key or authorized staff sign-in required"),
+      "403": errorResponse("Permission denied"),
+      "404": errorResponse("Passenger not found"),
+    },
+  },
+  {
     method: "get", path: "/api/admin/audit-logs", tag: "Admin", summary: "Audit log, newest first (permission admin:audit)",
     security: adminAccess, parameters: [limitParam],
     responses: { "200": json({ type: "object", properties: { auditLogs: { type: "array", items: ref("AuditLog") } } }), "401": errorResponse("Admin key or authorized staff sign-in required"), "403": errorResponse("Permission denied") },

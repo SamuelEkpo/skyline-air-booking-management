@@ -691,6 +691,41 @@ app.get("/api/admin/passengers", requireAdminOrPermission("passengers:read"), as
   });
 });
 
+// Admin per-passenger bookings (Phase 2 remainder, Module D: "admin view
+// of a passenger's bookings"). Same gate as the passenger list
+// (passengers:read, admin key also accepted) and, like that read of
+// personal data, audit-logged. Bookings use the standard bookingJson
+// shape — the same formatting (money strings, flight block, payment stub
+// state) the rest of the API returns. 404 when the passenger id does not
+// exist, so a mistyped id cannot be mistaken for "no bookings".
+app.get("/api/admin/passengers/:id/bookings", requireAdminOrPermission("passengers:read"), async (req: Request, res: Response) => {
+  const passenger = await prisma.user.findUnique({ where: { id: req.params.id } });
+  if (!passenger) return error(res, 404, "PASSENGER_NOT_FOUND", "No passenger exists with that id.");
+  const bookings = await prisma.booking.findMany({
+    where: { userId: passenger.id },
+    orderBy: { createdAt: "desc" },
+    include: bookingInclude,
+  });
+  const { actor, actorRole } = auditActor(req);
+  await recordAudit({
+    actor,
+    actorRole,
+    action: "passengers.bookings",
+    entity: "User",
+    entityId: passenger.id,
+    metadata: { returned: bookings.length },
+  });
+  return res.json({
+    passenger: {
+      ...userJson(passenger),
+      phone: passenger.phone,
+      hasAccount: Boolean(passenger.passwordHash),
+      createdAt: passenger.createdAt.toISOString(),
+    },
+    bookings: bookings.map(bookingJson),
+  });
+});
+
 // Audit log view (Phase 2). Gated by admin:audit (admin key also
 // accepted). Returns newest first; metadata is parsed back to an object.
 app.get("/api/admin/audit-logs", requireAdminOrPermission("admin:audit"), async (req: Request, res: Response) => {

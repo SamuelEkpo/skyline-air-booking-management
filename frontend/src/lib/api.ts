@@ -115,6 +115,64 @@ export type AdminFlight = Flight & {
   occupancyPercent: number;
 };
 
+// Phase 2: one staff account from GET /api/admin/employees — a User with
+// a staff role plus its 1:1 Employee profile (backend/src/employees.ts).
+export type Employee = {
+  id: string;
+  employeeId: string; // EMP-XXXXXX
+  department: string;
+  position: string;
+  category: string;
+  status: string;
+  user: AuthUser & { phone: string | null };
+  createdAt: string;
+  updatedAt: string;
+};
+
+// Phase 2: one row from GET /api/admin/passengers.
+export type AdminPassenger = AuthUser & {
+  phone: string | null;
+  bookingsCount: number;
+  hasAccount: boolean;
+  createdAt: string;
+};
+
+// The 15 spec roles (backend/src/rbac.ts) minus PASSENGER — the roles an
+// admin may assign to a staff account. Mirrors the backend list for the
+// form's <select>; the API re-validates every value server-side.
+export const STAFF_ROLES = [
+  "SUPER_ADMINISTRATOR",
+  "ADMINISTRATOR",
+  "OPERATIONS_MANAGER",
+  "FLIGHT_OPERATIONS_OFFICER",
+  "AIRPORT_MANAGER",
+  "CHECK_IN_OFFICER",
+  "BOARDING_OFFICER",
+  "FLEET_MANAGER",
+  "MAINTENANCE_PERSONNEL",
+  "HR_MANAGER",
+  "FINANCE_MANAGER",
+  "CUSTOMER_SERVICE_REPRESENTATIVE",
+  "PILOT",
+  "CABIN_CREW",
+] as const;
+
+// The nine staff categories named in spec Module I
+// (backend/src/employees.ts EMPLOYEE_CATEGORIES).
+export const EMPLOYEE_CATEGORIES = [
+  "PILOT",
+  "CABIN_CREW",
+  "GROUND_OPERATIONS",
+  "CUSTOMER_SERVICE",
+  "FLIGHT_OPERATIONS",
+  "FINANCE",
+  "HUMAN_RESOURCES",
+  "ADMINISTRATION",
+  "MAINTENANCE",
+] as const;
+
+export const EMPLOYEE_STATUSES = ["ACTIVE", "ON_LEAVE", "SUSPENDED", "TERMINATED"] as const;
+
 // Phase 2: one audit-log row from GET /api/admin/audit-logs.
 export type AuditLog = {
   id: string;
