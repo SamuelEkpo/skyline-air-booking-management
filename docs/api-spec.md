@@ -1,10 +1,16 @@
 # Skyline Air — Core API Specification (MVP)
 
-Status: Proposal for Samuel's review — Phase 1 design document.
-Date: 2026-12-03
-Scope: Only the MVP slice in `mvp-scope.md`. Models and enums are as in
-`database-design.md`. Booking reference format everywhere: `SKY-XXXXXX`
-(prefix `SKY-` + 6 uppercase alphanumeric characters, e.g. `SKY-7K2QX9`).
+Status: Living document, updated 2026-12-04 to reflect the implemented
+API (MVP slice + Phase 3 accounts/check-in + Phase 1 hardening + Phase 2
+RBAC/audit). The original MVP proposal text is preserved where it still
+matches the code. Per `SPEC_ROADMAP.md`, this hand-written spec is to be
+replaced by generated OpenAPI in a later Phase 1 item; until then this
+file is the accurate reference.
+Date: 2026-12-03 (original), 2026-12-04 (this revision)
+Scope: The implemented backend in `backend/src/app.ts`. Models and enums
+are as in `database-design.md`. Booking reference format everywhere:
+`SKY-XXXXXX` (prefix `SKY-` + 6 uppercase alphanumeric characters, e.g.
+`SKY-7K2QX9`).
 
 ## Conventions
 
@@ -22,13 +28,27 @@ Scope: Only the MVP slice in `mvp-scope.md`. Models and enums are as in
 { "error": { "code": "FLIGHT_NOT_FOUND", "message": "No flight exists with that id." } }
 ```
 
-- **Auth: none in the MVP.** There is no registration, login, session or
-  token in these endpoints, per `mvp-scope.md`. Passenger identity at
-  booking time is the passenger record matched by email (FR-P2). Auth is a
-  later addition per the plan; when it lands, booking creation/retrieval
-  will require the booking's owner (or an admin), and this spec must be
-  revised then. These endpoints must not be exposed publicly in production
-  before that.
+- **Auth (implemented).** Passenger accounts use JWT bearer tokens
+  (`Authorization: Bearer <token>`, issued by register/login — §8).
+  Public endpoints (health, airports, flight search/details, guest
+  booking, booking retrieve/cancel by reference, check-in by reference)
+  need no token; a guest booking's passenger identity is the record
+  matched by email (FR-P2), and a booking made with a token is linked to
+  that account. Account endpoints (`/api/auth/me`,
+  `/api/auth/bookings`) require a token (`401 AUTH_REQUIRED` /
+  `401 INVALID_TOKEN`).
+- **Admin authorization.** Every `/api/admin/*` route accepts EITHER the
+  shared admin API key (`x-admin-key` header, `ADMIN_API_KEY` env) OR a
+  staff JWT whose role holds the route's permission (15-role RBAC in
+  `backend/src/rbac.ts`). No credentials → `401 ADMIN_KEY_REQUIRED`;
+  a signed-in role without the permission → `403 PERMISSION_DENIED`.
+  Route permissions: stats/flights/bookings → `admin:dashboard`;
+  passengers → `passengers:read`; audit-logs → `admin:audit`.
+- **Rate limiting.** `POST /api/auth/login`: 20 requests / 15 min / IP
+  (env `AUTH_LOGIN_RATE_LIMIT_MAX`). `POST /api/bookings`: 30 / 15 min /
+  IP (env `BOOKING_RATE_LIMIT_MAX`). Exceeding a limit returns
+  `429 { "error": { "code": "RATE_LIMITED", ... } }`. Secure headers are
+  set on all responses via helmet.
 
 ## Endpoints
 
@@ -171,10 +191,79 @@ Errors: `404 BOOKING_NOT_FOUND`.
 No refund is issued: payments and refunds are a later phase (see
 `mvp-scope.md`).
 
-## Explicitly not in the MVP API
+### 7. Airports directory
 
-No auth endpoints, no passenger profile/history endpoints, no booking
-modification, no payment endpoints, no admin or flight-management
-endpoints, and no notification endpoints. All are later phases per
-`mvp-scope.md`, and the README's Swagger/OpenAPI documentation is to be
-generated from this spec when the backend is scaffolded in Phase 2.
+`GET /api/airports` — public. Response `200`:
+`{ "airports": [{ "code", "city", "name", "country" }] }` for the served
+network (currently a code constant; promotion to a database model is a
+Phase 3 roadmap item).
+
+### 8. Passenger accounts
+
+- `POST /api/auth/register` — body `{ firstName, lastName, email,
+  password (min 8 chars), phone? }`. Response `201 { token, user }`.
+  Registering with the email of an earlier guest booking claims that
+  record and its bookings. Errors: `400 VALIDATION_ERROR`,
+  `409 EMAIL_TAKEN`. Passwords are stored only as bcrypt hashes.
+- `POST /api/auth/login` — body `{ email, password }`. Response
+  `200 { token, user }`. Errors: `400 VALIDATION_ERROR`,
+  `401 INVALID_CREDENTIALS` (one generic message — it never reveals
+  whether the email or the password failed), `429 RATE_LIMITED`.
+- `GET /api/auth/me` — requires a token. Response `200 { user }`.
+- `GET /api/auth/bookings` — requires a token. Response
+  `200 { bookings: [Booking] }` for the signed-in account only.
+
+The `user` object is `{ id, firstName, lastName, email, role }`; it never
+contains the password hash. Roles are the 15 spec roles (`src/rbac.ts`);
+passenger accounts are created with role `PASSENGER`.
+
+### 9. Online check-in
+
+`POST /api/bookings/:reference/check-in` — no body. Only `CONFIRMED`
+bookings on flights that have not departed. Response `200`: the Booking
+object with `status: "CHECKED_IN"` and a `checkIn` object
+`{ seat, gate, checkedInAt, boardingAt }` (the Booking object in §4 also
+carries `checkIn`, `null` until check-in, and a `payment` object for the
+payment stub: `{ status, provider: "STUB", amount, currency,
+collected: false }` — no money is collected in this build). Errors:
+`404 BOOKING_NOT_FOUND`, `409 ALREADY_CHECKED_IN`,
+`409 NOT_CHECKABLE`, `409 FLIGHT_DEPARTED`, `409 NO_SEATS_AVAILABLE`.
+Cancelling a checked-in booking (§6) also cancels its check-in and
+releases the assigned seat.
+
+### 10. Admin endpoints
+
+All require admin authorization (see Conventions). All are read-only in
+this build.
+
+- `GET /api/admin/stats` (`admin:dashboard`) — network totals (flights,
+  upcoming flights, bookings, passengers, seats sold, booked value —
+  labelled booked value, not collected revenue), occupancy, bookings by
+  status, top routes. Real aggregates over live data; nothing hardcoded.
+- `GET /api/admin/flights` (`admin:dashboard`) — all flights with
+  bookings count, seats sold and occupancy percent.
+- `GET /api/admin/bookings` (`admin:dashboard`) — recent bookings,
+  `?limit=` (default 50, max 200).
+- `GET /api/admin/passengers` (`passengers:read`) — passenger list with
+  bookings count, `hasAccount` flag and `createdAt`; `?q=` searches
+  first/last name and email; `?limit=` as above. Never returns password
+  hashes. **This read is written to the audit log.**
+- `GET /api/admin/audit-logs` (`admin:audit`) — audit entries, newest
+  first, `?limit=` as above: `{ id, actor, actorRole, action, entity,
+  entityId, metadata, createdAt }`. Actor is a user id, or `"admin-key"`
+  when the shared key was used.
+
+### 11. Audit logging
+
+Administrative actions are recorded in the `AuditLog` table (actor,
+actorRole, action, entity, entityId, JSON metadata, timestamp). In this
+build, permission-gated reads of passenger data (`passengers.list`) are
+recorded; staff mutations will be recorded as they are introduced.
+
+## Explicitly not in the API yet
+
+No booking modification, no payment endpoints (payments are a labelled
+stub record only), no flight-management write endpoints, no employee
+management, and no notification endpoints. All are later phases per
+`SPEC_ROADMAP.md`. Swagger/OpenAPI generation remains a Phase 1 roadmap
+item; this document is maintained by hand until then.

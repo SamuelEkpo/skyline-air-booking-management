@@ -68,6 +68,9 @@ declare global {
   namespace Express {
     interface Request {
       authUser?: AuthUser;
+      // Set when an /api/admin/* request was authorized by the shared
+      // admin API key rather than a staff JWT (see src/rbac.ts).
+      adminViaKey?: boolean;
     }
   }
 }
@@ -95,12 +98,17 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
   return next();
 }
 
-// Requires the admin API key in the `x-admin-key` header.
-export function requireAdmin(req: Request, res: Response, next: NextFunction) {
+// Constant-time check of the `x-admin-key` header against ADMIN_API_KEY.
+export function hasValidAdminKey(req: Request): boolean {
   const provided = req.header("x-admin-key") ?? "";
   const a = Buffer.from(provided);
   const b = Buffer.from(ADMIN_API_KEY);
-  const ok = a.length === b.length && timingSafeEqual(a, b);
-  if (!ok) return deny(res, 401, "ADMIN_KEY_REQUIRED", "A valid admin key (x-admin-key header) is required.");
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+// Requires the admin API key in the `x-admin-key` header.
+export function requireAdmin(req: Request, res: Response, next: NextFunction) {
+  if (!hasValidAdminKey(req)) return deny(res, 401, "ADMIN_KEY_REQUIRED", "A valid admin key (x-admin-key header) is required.");
+  req.adminViaKey = true;
   return next();
 }

@@ -29,7 +29,7 @@ model User {
   // guest/passenger records created implicitly by the booking flow —
   // such a record can later be "claimed" by registering with its email.
   passwordHash String?
-  role      String   @default("PASSENGER") // design enum UserRole: PASSENGER | ADMIN
+  role      String   @default("PASSENGER") // 15 spec roles as code (src/rbac.ts); legacy "ADMIN" is an alias for ADMINISTRATOR there
 
   bookings Booking[]
 
@@ -82,6 +82,26 @@ model Booking {
 
   @@index([userId])
   @@index([flightId])
+}
+
+// Phase 2 — administrative audit log (spec §5/§7, roadmap §3).
+// actor is a plain string (a User id, or "admin-key" for the shared-key
+// path), deliberately NOT a foreign key: audit rows must survive account
+// deletion and must also be able to record non-account actors.
+model AuditLog {
+  id        String   @id @default(uuid())
+  actor     String
+  actorRole String?
+  action    String // e.g. "passengers.list", "audit.read"
+  entity    String // e.g. "User", "AuditLog"
+  entityId  String?
+  metadata  String? // JSON-encoded small object (SQLite has no Json type)
+
+  createdAt DateTime @default(now())
+
+  @@index([actor])
+  @@index([action])
+  @@index([createdAt])
 }
 
 // Modelled for later (README Phase 5) — NOT built in the MVP.

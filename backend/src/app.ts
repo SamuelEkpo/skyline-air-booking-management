@@ -1,5 +1,7 @@
 import express, { Request, Response } from "express";
 import cors from "cors";
+import helmet from "helmet";
+import rateLimit from "express-rate-limit";
 import { prisma } from "./prisma";
 import { generateBookingReference } from "./utils/reference";
 import {
@@ -9,12 +11,42 @@ import {
   userJson,
   optionalAuth,
   requireAuth,
-  requireAdmin,
 } from "./auth";
+import { requireAdminOrPermission } from "./rbac";
+import { recordAudit, auditActor } from "./audit";
 
 export const app = express();
+// Phase 1 close-out hardening: secure headers (helmet) + CORS for the
+// existing frontend (cors() defaults, unchanged behaviour) + JSON body.
+app.use(helmet());
 app.use(cors());
 app.use(express.json());
+
+// Rate limiting (spec §7). Limits are per-IP and env-tunable; the 429
+// response uses the standard error envelope.
+function rateLimitedHandler(_req: Request, res: Response) {
+  return error(res, 429, "RATE_LIMITED", "Too many requests. Please wait a while and try again.");
+}
+function intEnv(name: string, fallback: number): number {
+  const v = Number(process.env[name]);
+  return Number.isInteger(v) && v > 0 ? v : fallback;
+}
+// Strict on login: credential-stuffing protection.
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: intEnv("AUTH_LOGIN_RATE_LIMIT_MAX", 20),
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: rateLimitedHandler,
+});
+// Booking creation: generous for real users, stops inventory abuse.
+const bookingLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: intEnv("BOOKING_RATE_LIMIT_MAX", 30),
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: rateLimitedHandler,
+});
 
 function error(res: Response, status: number, code: string, message: string) {
   return res.status(status).json({ error: { code, message } });
@@ -182,7 +214,7 @@ app.post("/api/auth/register", async (req: Request, res: Response) => {
   return res.status(201).json({ token: issueToken(u), user: u });
 });
 
-app.post("/api/auth/login", async (req: Request, res: Response) => {
+app.post("/api/auth/login", loginLimiter, async (req: Request, res: Response) => {
   const { email, password } = req.body ?? {};
   if (typeof email !== "string" || typeof password !== "string") {
     return error(res, 400, "VALIDATION_ERROR", "email and password are required.");
@@ -281,7 +313,7 @@ app.get("/api/flights/:id", async (req: Request, res: Response) => {
   return res.json(flightJson(flight));
 });
 
-app.post("/api/bookings", optionalAuth, async (req: Request, res: Response) => {
+app.post("/api/bookings", bookingLimiter, optionalAuth, async (req: Request, res: Response) => {
   const { flightId, seats, passenger } = req.body ?? {};
   // Signed-in passengers book under their account (passenger block may be
   // omitted — the account supplies name/email). Guests must supply it, as
@@ -487,14 +519,16 @@ app.post("/api/bookings/:reference/check-in", async (req: Request, res: Response
 // Admin read endpoints (pro-polish pass). Read-only views over the same data
 // the booking flow writes, for the operations dashboard. Phase 3: every
 // /api/admin/* route requires the admin API key (x-admin-key header,
-// ADMIN_API_KEY env — see src/auth.ts). This is a shared operations key,
-// not per-admin accounts; it keeps the dashboard out of public reach but
-// should be replaced by real admin accounts before production exposure.
+// ADMIN_API_KEY env — see src/auth.ts). Phase 2 (roadmap §4.3 step 1):
+// each route ALSO accepts a staff JWT whose role holds the route's
+// permission (requireAdminOrPermission in src/rbac.ts) — the admin key
+// keeps working exactly as before, and per-role staff accounts are now
+// possible alongside it. The shared key should still be retired in
+// favour of staff accounts before production exposure (roadmap §4.3
+// step 4).
 // ---------------------------------------------------------------------------
 
-app.use("/api/admin", requireAdmin);
-
-app.get("/api/admin/stats", async (_req: Request, res: Response) => {
+app.get("/api/admin/stats", requireAdminOrPermission("admin:dashboard"), async (_req: Request, res: Response) => {
   const now = new Date();
   const [flights, bookings, passengers, revenueAgg, seatsAgg, byStatus, routeGroups] =
     await Promise.all([
@@ -560,7 +594,7 @@ app.get("/api/admin/stats", async (_req: Request, res: Response) => {
   });
 });
 
-app.get("/api/admin/flights", async (_req: Request, res: Response) => {
+app.get("/api/admin/flights", requireAdminOrPermission("admin:dashboard"), async (_req: Request, res: Response) => {
   const flights = await prisma.flight.findMany({
     orderBy: { departureAt: "asc" },
     include: { _count: { select: { bookings: true } } },
@@ -577,7 +611,7 @@ app.get("/api/admin/flights", async (_req: Request, res: Response) => {
   });
 });
 
-app.get("/api/admin/bookings", async (req: Request, res: Response) => {
+app.get("/api/admin/bookings", requireAdminOrPermission("admin:dashboard"), async (req: Request, res: Response) => {
   const raw = Number(req.query.limit ?? 50);
   const limit = Number.isInteger(raw) && raw > 0 ? Math.min(raw, 200) : 50;
   const bookings = await prisma.booking.findMany({
@@ -586,4 +620,71 @@ app.get("/api/admin/bookings", async (req: Request, res: Response) => {
     include: bookingInclude,
   });
   return res.json({ bookings: bookings.map(bookingJson) });
+});
+
+// ---------------------------------------------------------------------------
+// Admin passenger list/search (Phase 2, Module D gap). Permission-gated
+// read of passenger data (passengers:read): the admin key is accepted as
+// on all /api/admin/* routes, and staff roles holding passengers:read
+// (e.g. Check-in Officer, Customer Service Representative) can use their
+// own sign-in. This is a permission-gated read of personal data, so it
+// is recorded in the audit log (roadmap §4.3 step 3). passwordHash is
+// never returned.
+// ---------------------------------------------------------------------------
+
+app.get("/api/admin/passengers", requireAdminOrPermission("passengers:read"), async (req: Request, res: Response) => {
+  const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
+  const raw = Number(req.query.limit ?? 50);
+  const limit = Number.isInteger(raw) && raw > 0 ? Math.min(raw, 200) : 50;
+  const passengers = await prisma.user.findMany({
+    where: q
+      ? {
+          OR: [
+            { firstName: { contains: q } },
+            { lastName: { contains: q } },
+            { email: { contains: q } },
+          ],
+        }
+      : undefined,
+    orderBy: { createdAt: "desc" },
+    take: limit,
+    include: { _count: { select: { bookings: true } } },
+  });
+  const { actor, actorRole } = auditActor(req);
+  await recordAudit({
+    actor,
+    actorRole,
+    action: "passengers.list",
+    entity: "User",
+    metadata: { query: q || null, returned: passengers.length },
+  });
+  return res.json({
+    passengers: passengers.map((u) => ({
+      ...userJson(u),
+      phone: u.phone,
+      bookingsCount: u._count.bookings,
+      hasAccount: Boolean(u.passwordHash),
+      createdAt: u.createdAt.toISOString(),
+    })),
+  });
+});
+
+// Audit log view (Phase 2). Gated by admin:audit (admin key also
+// accepted). Returns newest first; metadata is parsed back to an object.
+app.get("/api/admin/audit-logs", requireAdminOrPermission("admin:audit"), async (req: Request, res: Response) => {
+  const raw = Number(req.query.limit ?? 50);
+  const limit = Number.isInteger(raw) && raw > 0 ? Math.min(raw, 200) : 50;
+  const logs = await prisma.auditLog.findMany({ orderBy: { createdAt: "desc" }, take: limit });
+  return res.json({
+    auditLogs: logs.map((l) => ({
+      id: l.id,
+      actor: l.actor,
+      actorRole: l.actorRole,
+      action: l.action,
+      entity: l.entity,
+      entityId: l.entityId,
+      metadata: l.metadata ? JSON.parse(l.metadata) : null,
+      createdAt: l.createdAt.toISOString(),
+    })),
+  });
 });
