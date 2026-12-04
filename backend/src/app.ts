@@ -13,7 +13,7 @@ import {
   optionalAuth,
   requireAuth,
 } from "./auth";
-import { requireAdminOrPermission, canonicalRole } from "./rbac";
+import { requireAdminOrPermission, canonicalRole, hasPermission } from "./rbac";
 import { recordAudit, auditActor } from "./audit";
 import {
   STAFF_ROLES,
@@ -71,6 +71,24 @@ import {
   paystackConfigured,
   ProviderNotConfiguredError,
 } from "./payments";
+import {
+  notify,
+  notifyBooking,
+  notificationJson,
+  dispatchCheckInOpenedNotifications,
+  isNotificationEvent,
+  NOTIFICATION_EVENTS,
+} from "./notifications";
+import {
+  SUPPORT_TICKET_TYPES,
+  SUPPORT_TICKET_STATUSES,
+  isSupportTicketType,
+  isSupportTicketStatus,
+  generateSupportReference,
+  supportTicketJson,
+  parseCrmTags,
+  validateCrmTags,
+} from "./support";
 import {
   FLIGHT_STATUSES,
   isFlightStatus,
@@ -766,6 +784,13 @@ app.post("/api/bookings", bookingLimiter, optionalAuth, async (req: Request, res
     }
     return error(res, 409, "INSUFFICIENT_SEATS", "This flight does not have enough available seats.");
   }
+  // Phase 7 (Module L): booking-confirmed + ticket-issued events.
+  // The TICKET_ISSUED email is the Phase 5 ticket delivery, wired
+  // through this engine: it carries the ticket numbers and activates
+  // the day an email provider is configured (until then its delivery
+  // record honestly reads NOT_CONFIGURED). notify() never throws.
+  await notifyBooking(booking, "BOOKING_CONFIRMED");
+  await notifyBooking(booking, "TICKET_ISSUED");
   return res.status(201).json(bookingJson(await bookingWithClasses(booking)));
 });
 
@@ -860,6 +885,8 @@ app.post("/api/bookings/:reference/cancel", async (req: Request, res: Response) 
     });
   });
 
+  // Phase 7 (Module L): cancellation event to the booker.
+  await notifyBooking(updated, "BOOKING_CANCELLED");
   return res.json(bookingJson(await bookingWithClasses(updated)));
 });
 
@@ -1689,6 +1716,14 @@ app.post("/api/payments/webhook/paystack", async (req: Request, res: Response) =
         entityId: refund.id,
         metadata: { paymentId: refund.paymentId },
       });
+      // Phase 7 (Module L): refund-processed event to the booker.
+      const refundedBooking = await prisma.booking.findUnique({
+        where: { id: refund.bookingId },
+        include: bookingInclude,
+      });
+      if (refundedBooking) {
+        await notifyBooking(refundedBooking, "REFUND_PROCESSED", { amount: money(refund.amount), currency: refund.currency });
+      }
       return res.json({ received: true, applied: true });
     }
     await prisma.refund.update({ where: { id: refund.id }, data: { status: "FAILED" } });
@@ -1830,6 +1865,14 @@ app.post("/api/admin/refunds/:id/approve", requireAdminOrPermission("refunds:app
     });
     await refreshPaymentRefundState(refund.paymentId);
     await recordAudit({ actor, actorRole, action: "refunds.processed", entity: "Refund", entityId: refund.id, metadata: { amount: Number(refund.amount) } });
+    // Phase 7 (Module L): refund-processed event to the booker.
+    const refundedBooking = await prisma.booking.findUnique({
+      where: { id: refund.bookingId },
+      include: bookingInclude,
+    });
+    if (refundedBooking) {
+      await notifyBooking(refundedBooking, "REFUND_PROCESSED", { amount: money(refund.amount), currency: refund.currency });
+    }
     return res.json({ refund: refundJson(updated), execution: result });
   }
   if (result.outcome === "PENDING") {
@@ -2841,6 +2884,17 @@ app.post("/api/admin/flights/:id/status", requireAdminOrPermission("flights:stat
     include: flightInclude,
   });
   await auditOps(req, "flights.status", "Flight", flight.id, { flightNumber: flight.flightNumber, from: existing.status, to });
+  // Phase 7 (Module L): schedule-change / delay / cancellation events
+  // — every booker with a live (non-cancelled) booking on this flight
+  // is notified of the transition. (The idempotent no-op above returns
+  // before this point, so a re-sent status never double-notifies.)
+  const affected = await prisma.booking.findMany({
+    where: { flightId: flight.id, status: { not: "CANCELLED" } },
+    include: bookingInclude,
+  });
+  for (const b of affected) {
+    await notifyBooking(b, "FLIGHT_STATUS_CHANGED", { fromStatus: existing.status, toStatus: to });
+  }
   return res.json(flightJson(flight));
 });
 
@@ -3039,6 +3093,424 @@ app.get("/api/admin/audit-logs", requireAdminOrPermission("admin:audit"), async 
       createdAt: l.createdAt.toISOString(),
     })),
   });
+});
+
+// ---------------------------------------------------------------------------
+// Phase 7 — customer service: notification inbox, support tickets
+// (Module K) and CRM views, plus the admin notification delivery log
+// and check-in-opened dispatch (Module L). The engine itself lives in
+// src/notifications.ts; support shapes in src/support.ts.
+// ---------------------------------------------------------------------------
+
+// The signed-in passenger's in-app inbox (Module L): the IN_APP rows
+// the engine stored for their account, newest first, with the unread
+// count. Email delivery state lives in the admin delivery log — the
+// inbox is the channel the passenger actually reads in-product.
+app.get("/api/auth/notifications", requireAuth, async (req: Request, res: Response) => {
+  const raw = Number(req.query.limit ?? 50);
+  const limit = Number.isInteger(raw) && raw > 0 ? Math.min(raw, 200) : 50;
+  const where = { userId: req.authUser!.id, channel: "IN_APP" as const };
+  const [rows, unreadCount] = await Promise.all([
+    prisma.notification.findMany({ where, orderBy: { createdAt: "desc" }, take: limit }),
+    prisma.notification.count({ where: { ...where, readAt: null } }),
+  ]);
+  return res.json({ notifications: rows.map(notificationJson), unreadCount });
+});
+
+app.patch("/api/auth/notifications/:id/read", requireAuth, async (req: Request, res: Response) => {
+  const row = await prisma.notification.findUnique({ where: { id: req.params.id } });
+  if (!row || row.userId !== req.authUser!.id || row.channel !== "IN_APP") {
+    return error(res, 404, "NOTIFICATION_NOT_FOUND", "No notification with that id exists in your inbox.");
+  }
+  const updated = row.readAt
+    ? row
+    : await prisma.notification.update({ where: { id: row.id }, data: { readAt: new Date() } });
+  return res.json({ notification: notificationJson(updated) });
+});
+
+const supportTicketInclude = {
+  user: true,
+  booking: { select: { reference: true } },
+  messages: { orderBy: { createdAt: "asc" as const } },
+  _count: { select: { messages: true } },
+};
+
+// Load a support ticket for the signed-in user: the owner, or any
+// staff account holding support:manage, may proceed; everyone else
+// gets the same 404 as a nonexistent ticket (no existence leak).
+async function loadSupportTicket(req: Request, res: Response) {
+  const ticket = await prisma.supportTicket.findUnique({
+    where: { id: req.params.id },
+    include: supportTicketInclude,
+  });
+  if (!ticket) {
+    error(res, 404, "SUPPORT_TICKET_NOT_FOUND", "No support ticket exists with that id.");
+    return null;
+  }
+  const isOwner = ticket.userId === req.authUser!.id;
+  const isStaff = hasPermission(req.authUser!.role, "support:manage");
+  if (!isOwner && !isStaff) {
+    error(res, 404, "SUPPORT_TICKET_NOT_FOUND", "No support ticket exists with that id.");
+    return null;
+  }
+  return ticket;
+}
+
+// Open a support ticket (Module K). Account required (the ticket is
+// the passenger's service record); an optional bookingReference must
+// name one of the passenger's OWN bookings.
+app.post("/api/support/tickets", requireAuth, async (req: Request, res: Response) => {
+  const { type, subject, message, bookingReference } = req.body ?? {};
+  const ticketType = type ?? "ENQUIRY";
+  if (!isSupportTicketType(ticketType)) {
+    return error(res, 400, "VALIDATION_ERROR", `type must be one of: ${SUPPORT_TICKET_TYPES.join(", ")}.`);
+  }
+  if (!isNonEmptyString(subject) || subject.trim().length > 140) {
+    return error(res, 400, "VALIDATION_ERROR", "subject is required (max 140 characters).");
+  }
+  if (!isNonEmptyString(message) || message.trim().length > 5000) {
+    return error(res, 400, "VALIDATION_ERROR", "message is required (max 5000 characters).");
+  }
+  let bookingId: string | null = null;
+  if (bookingReference !== undefined && bookingReference !== null) {
+    const booking = await prisma.booking.findUnique({ where: { reference: String(bookingReference) } });
+    if (!booking) return error(res, 404, "BOOKING_NOT_FOUND", "No booking exists with that reference.");
+    if (booking.userId !== req.authUser!.id) {
+      return error(res, 403, "BOOKING_NOT_OWNED", "That booking belongs to a different passenger account.");
+    }
+    bookingId = booking.id;
+  }
+  // Reference with collision retry, like booking references.
+  let ticket = null;
+  for (let attempt = 0; attempt < 10 && !ticket; attempt++) {
+    const reference = generateSupportReference();
+    const clash = await prisma.supportTicket.findUnique({ where: { reference } });
+    if (clash) continue;
+    ticket = await prisma.supportTicket.create({
+      data: {
+        reference,
+        userId: req.authUser!.id,
+        bookingId,
+        type: ticketType,
+        subject: subject.trim(),
+        messages: {
+          create: { authorId: req.authUser!.id, authorRole: req.authUser!.role, body: message.trim() },
+        },
+      },
+      include: supportTicketInclude,
+    });
+  }
+  if (!ticket) return error(res, 500, "REFERENCE_GENERATION_FAILED", "Could not allocate a support reference. Please try again.");
+  // Module L: the passenger gets an in-app (+ email, when configured)
+  // confirmation that the ticket was opened.
+  await notify({
+    event: "SUPPORT_TICKET_CREATED",
+    userId: ticket.userId,
+    email: ticket.user.email,
+    supportTicketId: ticket.id,
+    bookingId: ticket.bookingId,
+    data: {
+      passengerName: `${ticket.user.firstName} ${ticket.user.lastName}`,
+      ticketReference: ticket.reference,
+      ticketSubject: ticket.subject,
+    },
+  });
+  return res.status(201).json({ ticket: supportTicketJson(ticket) });
+});
+
+// The signed-in passenger's own tickets, newest first.
+app.get("/api/support/tickets", requireAuth, async (req: Request, res: Response) => {
+  const raw = Number(req.query.limit ?? 50);
+  const limit = Number.isInteger(raw) && raw > 0 ? Math.min(raw, 200) : 50;
+  const tickets = await prisma.supportTicket.findMany({
+    where: { userId: req.authUser!.id },
+    orderBy: { updatedAt: "desc" },
+    take: limit,
+    include: { booking: { select: { reference: true } }, _count: { select: { messages: true } } },
+  });
+  return res.json({
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    tickets: tickets.map((t: any) => supportTicketJson({ ...t, user: req.authUser })),
+  });
+});
+
+app.get("/api/support/tickets/:id", requireAuth, async (req: Request, res: Response) => {
+  const ticket = await loadSupportTicket(req, res);
+  if (!ticket) return;
+  return res.json({ ticket: supportTicketJson(ticket) });
+});
+
+// Reply in a support conversation. Staff replies (support:manage)
+// move an OPEN ticket to IN_PROGRESS and notify the passenger
+// (Module L SUPPORT_TICKET_UPDATED); a passenger reply on a
+// RESOLVED/CLOSED ticket reopens it so the conversation is never a
+// dead end.
+app.post("/api/support/tickets/:id/messages", requireAuth, async (req: Request, res: Response) => {
+  const ticket = await loadSupportTicket(req, res);
+  if (!ticket) return;
+  const { body } = req.body ?? {};
+  if (!isNonEmptyString(body) || body.trim().length > 5000) {
+    return error(res, 400, "VALIDATION_ERROR", "body is required (max 5000 characters).");
+  }
+  const isStaff = ticket.userId !== req.authUser!.id;
+  const created = await prisma.supportMessage.create({
+    data: { ticketId: ticket.id, authorId: req.authUser!.id, authorRole: req.authUser!.role, body: body.trim() },
+  });
+  let status = ticket.status as string;
+  if (isStaff && status === "OPEN") status = "IN_PROGRESS";
+  if (!isStaff && (status === "RESOLVED" || status === "CLOSED")) status = "OPEN";
+  if (status !== ticket.status) {
+    await prisma.supportTicket.update({ where: { id: ticket.id }, data: { status: status as never } });
+  } else {
+    await prisma.supportTicket.update({ where: { id: ticket.id }, data: { updatedAt: new Date() } });
+  }
+  if (isStaff) {
+    const { actor, actorRole } = auditActor(req);
+    await recordAudit({ actor, actorRole, action: "support.reply", entity: "SupportTicket", entityId: ticket.id, metadata: { reference: ticket.reference } });
+    await notify({
+      event: "SUPPORT_TICKET_UPDATED",
+      userId: ticket.userId,
+      email: ticket.user.email,
+      supportTicketId: ticket.id,
+      bookingId: ticket.bookingId,
+      data: {
+        passengerName: `${ticket.user.firstName} ${ticket.user.lastName}`,
+        ticketReference: ticket.reference,
+        ticketSubject: ticket.subject,
+      },
+    });
+  }
+  const fresh = await prisma.supportTicket.findUnique({ where: { id: ticket.id }, include: supportTicketInclude });
+  return res.status(201).json({ message: { id: created.id }, ticket: supportTicketJson(fresh!) });
+});
+
+// --- Support queue (staff, Module K CSR interface) --------------------------
+
+app.get("/api/admin/support/tickets", requireAdminOrPermission("support:manage"), async (req: Request, res: Response) => {
+  const raw = Number(req.query.limit ?? 50);
+  const limit = Number.isInteger(raw) && raw > 0 ? Math.min(raw, 200) : 50;
+  const status = typeof req.query.status === "string" ? req.query.status : null;
+  const type = typeof req.query.type === "string" ? req.query.type : null;
+  if (status && !isSupportTicketStatus(status)) {
+    return error(res, 400, "VALIDATION_ERROR", `status must be one of: ${SUPPORT_TICKET_STATUSES.join(", ")}.`);
+  }
+  if (type && !isSupportTicketType(type)) {
+    return error(res, 400, "VALIDATION_ERROR", `type must be one of: ${SUPPORT_TICKET_TYPES.join(", ")}.`);
+  }
+  const tickets = await prisma.supportTicket.findMany({
+    where: {
+      ...(status ? { status: status as never } : {}),
+      ...(type ? { type: type as never } : {}),
+    },
+    orderBy: { updatedAt: "desc" },
+    take: limit,
+    include: supportTicketInclude,
+  });
+  const { actor, actorRole } = auditActor(req);
+  await recordAudit({ actor, actorRole, action: "support.list", entity: "SupportTicket", metadata: { count: tickets.length } });
+  return res.json({ tickets: tickets.map(supportTicketJson) });
+});
+
+app.get("/api/admin/support/tickets/:id", requireAdminOrPermission("support:manage"), async (req: Request, res: Response) => {
+  const ticket = await prisma.supportTicket.findUnique({ where: { id: req.params.id }, include: supportTicketInclude });
+  if (!ticket) return error(res, 404, "SUPPORT_TICKET_NOT_FOUND", "No support ticket exists with that id.");
+  return res.json({ ticket: supportTicketJson(ticket) });
+});
+
+// Change a ticket's workflow status. A real change notifies the
+// passenger (SUPPORT_TICKET_UPDATED); a no-op PATCH returns the
+// ticket unchanged and notifies nobody.
+app.patch("/api/admin/support/tickets/:id", requireAdminOrPermission("support:manage"), async (req: Request, res: Response) => {
+  const ticket = await prisma.supportTicket.findUnique({ where: { id: req.params.id }, include: supportTicketInclude });
+  if (!ticket) return error(res, 404, "SUPPORT_TICKET_NOT_FOUND", "No support ticket exists with that id.");
+  const { status } = req.body ?? {};
+  if (!isSupportTicketStatus(status)) {
+    return error(res, 400, "VALIDATION_ERROR", `status must be one of: ${SUPPORT_TICKET_STATUSES.join(", ")}.`);
+  }
+  if (status === ticket.status) return res.json({ ticket: supportTicketJson(ticket) });
+  const updated = await prisma.supportTicket.update({
+    where: { id: ticket.id },
+    data: { status },
+    include: supportTicketInclude,
+  });
+  const { actor, actorRole } = auditActor(req);
+  await recordAudit({ actor, actorRole, action: "support.status", entity: "SupportTicket", entityId: ticket.id, metadata: { from: ticket.status, to: status } });
+  await notify({
+    event: "SUPPORT_TICKET_UPDATED",
+    userId: ticket.userId,
+    email: ticket.user.email,
+    supportTicketId: ticket.id,
+    bookingId: ticket.bookingId,
+    data: {
+      passengerName: `${ticket.user.firstName} ${ticket.user.lastName}`,
+      ticketReference: ticket.reference,
+      ticketSubject: ticket.subject,
+    },
+  });
+  return res.json({ ticket: supportTicketJson(updated) });
+});
+
+// --- Notification delivery log + dispatch (staff, Module L) -----------------
+
+// The full delivery log across channels — the record that answers
+// "did we tell the passenger?" truthfully, including NOT_CONFIGURED
+// email attempts while no provider is chosen.
+app.get("/api/admin/notifications", requireAdminOrPermission("support:manage"), async (req: Request, res: Response) => {
+  const raw = Number(req.query.limit ?? 50);
+  const limit = Number.isInteger(raw) && raw > 0 ? Math.min(raw, 200) : 50;
+  const channel = typeof req.query.channel === "string" ? req.query.channel : null;
+  const event = typeof req.query.event === "string" ? req.query.event : null;
+  const status = typeof req.query.status === "string" ? req.query.status : null;
+  if (channel && !["IN_APP", "EMAIL", "SMS", "WHATSAPP"].includes(channel)) {
+    return error(res, 400, "VALIDATION_ERROR", "channel must be one of: IN_APP, EMAIL, SMS, WHATSAPP.");
+  }
+  if (event && !isNotificationEvent(event)) {
+    return error(res, 400, "VALIDATION_ERROR", `event must be one of: ${NOTIFICATION_EVENTS.join(", ")}.`);
+  }
+  if (status && !["QUEUED", "SENT", "FAILED", "NOT_CONFIGURED"].includes(status)) {
+    return error(res, 400, "VALIDATION_ERROR", "status must be one of: QUEUED, SENT, FAILED, NOT_CONFIGURED.");
+  }
+  const rows = await prisma.notification.findMany({
+    where: {
+      ...(channel ? { channel: channel as never } : {}),
+      ...(event ? { event: event as never } : {}),
+      ...(status ? { status: status as never } : {}),
+    },
+    orderBy: { createdAt: "desc" },
+    take: limit,
+  });
+  const { actor, actorRole } = auditActor(req);
+  await recordAudit({ actor, actorRole, action: "notifications.list", entity: "Notification", metadata: { count: rows.length } });
+  return res.json({ notifications: rows.map(notificationJson) });
+});
+
+// Staff-triggered check-in-opened dispatch: notify every CONFIRMED
+// booking whose check-in window is open and that has not been
+// notified yet. Idempotent; the response reports exactly how many
+// notifications were created. (A timer/queue would run this in
+// production — see src/notifications.ts.)
+app.post("/api/admin/notifications/dispatch-check-in-opened", requireAdminOrPermission("support:manage"), async (req: Request, res: Response) => {
+  const result = await dispatchCheckInOpenedNotifications();
+  const { actor, actorRole } = auditActor(req);
+  await recordAudit({ actor, actorRole, action: "notifications.dispatch_check_in_opened", entity: "Notification", metadata: result });
+  return res.json(result);
+});
+
+// --- CRM: passenger profile, notes and tags (staff, Modules D/K) ------------
+
+// The CSR customer view: one passenger's record with their travel
+// and service history aggregated from the real rows — bookings (with
+// per-status counts), money actually collected from them (PAID
+// payments only), ticket count, open support tickets, recent
+// bookings/tickets conversations, internal notes and CRM tags.
+// A permission-gated read of personal data: audit-logged like the
+// other passenger reads.
+app.get("/api/admin/passengers/:id/profile", requireAdminOrPermission("passengers:read"), async (req: Request, res: Response) => {
+  const passenger = await prisma.user.findUnique({ where: { id: req.params.id } });
+  if (!passenger) return error(res, 404, "PASSENGER_NOT_FOUND", "No passenger exists with that id.");
+  const bookings = await prisma.booking.findMany({
+    where: { userId: passenger.id },
+    orderBy: { createdAt: "desc" },
+    include: bookingInclude,
+  });
+  const paidPayments = await prisma.payment.findMany({
+    where: { booking: { userId: passenger.id }, status: "PAID" },
+    select: { amount: true, currency: true },
+  });
+  const totalPaidByCurrency = new Map<string, number>();
+  for (const p of paidPayments) {
+    totalPaidByCurrency.set(p.currency, (totalPaidByCurrency.get(p.currency) ?? 0) + Number(p.amount));
+  }
+  const bookingsByStatus: Record<string, number> = {};
+  for (const b of bookings) bookingsByStatus[b.status] = (bookingsByStatus[b.status] ?? 0) + 1;
+  const [ticketsCount, openSupportTickets, supportTickets, notes] = await Promise.all([
+    prisma.ticket.count({ where: { booking: { userId: passenger.id } } }),
+    prisma.supportTicket.count({ where: { userId: passenger.id, status: { in: ["OPEN", "IN_PROGRESS"] } } }),
+    prisma.supportTicket.findMany({
+      where: { userId: passenger.id },
+      orderBy: { updatedAt: "desc" },
+      take: 10,
+      include: { booking: { select: { reference: true } }, _count: { select: { messages: true } } },
+    }),
+    prisma.passengerNote.findMany({
+      where: { passengerId: passenger.id },
+      orderBy: { createdAt: "desc" },
+      take: 20,
+    }),
+  ]);
+  const { actor, actorRole } = auditActor(req);
+  await recordAudit({ actor, actorRole, action: "passengers.profile", entity: "User", entityId: passenger.id, metadata: { bookings: bookings.length } });
+  return res.json({
+    passenger: {
+      ...userJson(passenger),
+      phone: passenger.phone,
+      hasAccount: Boolean(passenger.passwordHash),
+      crmTags: parseCrmTags(passenger.crmTags),
+      createdAt: passenger.createdAt.toISOString(),
+    },
+    stats: {
+      bookingsCount: bookings.length,
+      bookingsByStatus,
+      totalPaid: [...totalPaidByCurrency.entries()].map(([currency, amount]) => ({ currency, amount: amount.toFixed(2) })),
+      ticketsCount,
+      openSupportTickets,
+    },
+    recentBookings: (await bookingsWithClasses(bookings.slice(0, 5))).map(bookingJson),
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    supportTickets: supportTickets.map((t: any) => supportTicketJson({ ...t, user: passenger })),
+    notes: notes.map((n) => ({
+      id: n.id,
+      author: n.author,
+      body: n.body,
+      createdAt: n.createdAt.toISOString(),
+    })),
+  });
+});
+
+app.get("/api/admin/passengers/:id/notes", requireAdminOrPermission("passengers:read"), async (req: Request, res: Response) => {
+  const passenger = await prisma.user.findUnique({ where: { id: req.params.id } });
+  if (!passenger) return error(res, 404, "PASSENGER_NOT_FOUND", "No passenger exists with that id.");
+  const notes = await prisma.passengerNote.findMany({
+    where: { passengerId: passenger.id },
+    orderBy: { createdAt: "desc" },
+    take: 200,
+  });
+  return res.json({
+    notes: notes.map((n) => ({ id: n.id, author: n.author, body: n.body, createdAt: n.createdAt.toISOString() })),
+  });
+});
+
+// Internal staff notes (never visible to the passenger).
+app.post("/api/admin/passengers/:id/notes", requireAdminOrPermission("passengers:write"), async (req: Request, res: Response) => {
+  const passenger = await prisma.user.findUnique({ where: { id: req.params.id } });
+  if (!passenger) return error(res, 404, "PASSENGER_NOT_FOUND", "No passenger exists with that id.");
+  const { body } = req.body ?? {};
+  if (!isNonEmptyString(body) || body.trim().length > 2000) {
+    return error(res, 400, "VALIDATION_ERROR", "body is required (max 2000 characters).");
+  }
+  const { actor, actorRole } = auditActor(req);
+  const note = await prisma.passengerNote.create({
+    data: { passengerId: passenger.id, author: actor, body: body.trim() },
+  });
+  await recordAudit({ actor, actorRole, action: "passengers.note", entity: "User", entityId: passenger.id, metadata: { noteId: note.id } });
+  return res.status(201).json({
+    note: { id: note.id, author: note.author, body: note.body, createdAt: note.createdAt.toISOString() },
+  });
+});
+
+// Set the passenger's CRM tags (staff metadata, e.g. VIP).
+app.patch("/api/admin/passengers/:id/crm", requireAdminOrPermission("passengers:write"), async (req: Request, res: Response) => {
+  const passenger = await prisma.user.findUnique({ where: { id: req.params.id } });
+  if (!passenger) return error(res, 404, "PASSENGER_NOT_FOUND", "No passenger exists with that id.");
+  const validated = validateCrmTags(req.body?.tags);
+  if ("error" in validated) return error(res, 400, "VALIDATION_ERROR", validated.error);
+  const updated = await prisma.user.update({
+    where: { id: passenger.id },
+    data: { crmTags: JSON.stringify(validated.tags) },
+  });
+  const { actor, actorRole } = auditActor(req);
+  await recordAudit({ actor, actorRole, action: "passengers.crm", entity: "User", entityId: passenger.id, metadata: { tags: validated.tags } });
+  return res.json({ passengerId: updated.id, crmTags: validated.tags });
 });
 
 // ---------------------------------------------------------------------------

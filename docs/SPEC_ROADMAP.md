@@ -287,12 +287,13 @@ Remaining, in order:
 5. Transactions admin views, outstanding payments, expenses (`Expense` model), revenue reports (feeds Phase 8).
 **Exit tests:** sandbox payment verification tests (success/failure/webhook replay), refund flow tests, payment-state ↔ booking-state consistency tests, money-as-Decimal assertions. **No test may touch a live gateway or real card.**
 
-### Phase 7 — Customer service · **0% complete**
-Remaining, in order:
-1. Notification engine (Module L): event model, email channel first, `Notification` delivery log, templates for booking/payment/ticket/schedule-change/delay/cancellation/check-in/refund events; channel abstraction for later SMS/WhatsApp; background sending (this is where Redis + a job queue are introduced — with a real workload).
-2. Support system (Module K): `SupportTicket` (type: enquiry/complaint/feedback/lost-baggage/refund-request/assistance), passenger submission, CSR queue + responses, linkage to bookings.
-3. Customer management views for CSRs (passenger lookup, booking assistance actions under RBAC).
-**Exit tests:** notification event→delivery tests per event type (mocked provider), support ticket lifecycle tests, CSR permission tests.
+### Phase 7 — Customer service · **built on branch `phase7-notifications-crm` (2026-12-04); not merged/deployed**
+Done:
+1. ✅ Notification engine (Module L): `Notification` delivery log (channel, recipient, event, rendered subject/body, truthful status, provider + provider reference, failure reason); templates for booking-confirmed / payment-received / ticket-issued / flight-status-changed (covers schedule-change, delay, cancellation) / booking-cancelled / check-in-opened / refund-processed events, plus support-ticket created/updated. Channels: IN_APP (passenger inbox, always on) + EMAIL through a pluggable provider interface — a generic HTTP adapter behind `EMAIL_PROVIDER=http` + `EMAIL_API_URL`/`EMAIL_API_KEY`/`EMAIL_FROM`, and an honest no-send default: with no provider configured (the §6.3 choice is still Samuel's) email rows record **NOT_CONFIGURED — not sent**, never a fake SENT. The deferred Phase 5 ticket delivery runs through the TICKET_ISSUED event. SMS/WhatsApp exist in the channel value set only — no provider implements them. Check-in-opened fires via a staff-triggered, idempotent dispatch endpoint; **the Redis + job-queue background sending remains a production step** (a scheduler would call the same dispatch), deliberately not faked.
+2. ✅ Support system (Module K): one `SupportTicket` table (type: ENQUIRY/COMPLAINT/FEEDBACK/LOST_BAGGAGE/REFUND_REQUEST/BOOKING_ASSISTANCE/OTHER) + `SupportMessage` conversation log; passenger submission (optionally linked to one of their own bookings), CSR queue + responses, status workflow (passenger reply reopens RESOLVED/CLOSED).
+3. ✅ Customer management views for CSRs: passenger profile aggregating real bookings/collected money/tickets/open support tickets, internal notes + CRM tags (staff-only), under RBAC (`support:manage`, `passengers:read/write`; the CSR role gained `passengers:write` for notes/tags in this phase — it gates no other route). Booking-assistance actions (cancel/modify) remain the existing RBAC-gated booking tools.
+**Exit tests:** ✅ 14 new tests in `tests/phase7.test.ts` — event→delivery per event type with a mock transport + a local HTTP stub provider (no live calls), NOT_CONFIGURED/FAILED honesty, support lifecycle, CSR permission matrix. Full suite 159/159 against PostgreSQL.
+**Still open (Samuel's decisions):** the real email provider (§6.3) — until chosen, emails are recorded, not sent; SMS/WhatsApp providers; the background scheduler/queue for automatic check-in-opened dispatch.
 
 ### Phase 8 — Analytics · **~20% complete**
 Done: dashboard operational stats (real data).

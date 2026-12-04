@@ -157,6 +157,65 @@ enum RefundStatus {
   FAILED
 }
 
+// Phase 7 — notification engine (spec Module L, roadmap §3/§5).
+// Channels: IN_APP and EMAIL are implemented; SMS and WHATSAPP exist
+// in the value set because the spec requires the channel abstraction
+// to keep them open — no provider implements them yet, and no code
+// path creates SMS/WHATSAPP rows in this phase.
+enum NotificationChannel {
+  IN_APP
+  EMAIL
+  SMS
+  WHATSAPP
+}
+
+// The lifecycle events the engine emits (roadmap §5 Phase 7 item 1:
+// booking / payment / ticket / schedule-change / delay / cancellation
+// / check-in / refund; support events added for Module K workflows).
+enum NotificationEvent {
+  BOOKING_CONFIRMED
+  PAYMENT_RECEIVED
+  TICKET_ISSUED
+  BOOKING_CANCELLED
+  FLIGHT_STATUS_CHANGED
+  CHECK_IN_OPENED
+  REFUND_PROCESSED
+  SUPPORT_TICKET_CREATED
+  SUPPORT_TICKET_UPDATED
+}
+
+// Truthful delivery states (spec §12): SENT only when the channel
+// actually delivered (in-app: the row is in the recipient's inbox;
+// email: the configured provider accepted the message). NOT_CONFIGURED
+// is the honest state of an email attempt when no email provider is
+// configured — the message was NOT sent and the record says so.
+enum NotificationStatus {
+  QUEUED
+  SENT
+  FAILED
+  NOT_CONFIGURED
+}
+
+// Phase 7 — support tickets (spec Module K, roadmap §3): ONE table
+// for every request kind, discriminated by `type` (the roadmap's
+// explicit design: "one table, not five").
+enum SupportTicketType {
+  ENQUIRY
+  COMPLAINT
+  FEEDBACK
+  LOST_BAGGAGE
+  REFUND_REQUEST
+  BOOKING_ASSISTANCE
+  OTHER
+}
+
+enum SupportTicketStatus {
+  OPEN
+  IN_PROGRESS
+  RESOLVED
+  CLOSED
+}
+
 model User {
   id        String   @id @default(uuid())
   firstName String
@@ -169,8 +228,18 @@ model User {
   passwordHash String?
   role      UserRole @default(PASSENGER)
 
+  // Phase 7 (Module K): CRM tags for staff use — a JSON-encoded array
+  // of short strings (e.g. ["VIP","FREQUENT_FLYER"]). Stored as text
+  // like AuditLog.metadata: tags are display/filter metadata, nothing
+  // queries inside the array, and a tag table would be an unnecessary
+  // table (spec §12 rule 5). Managed via PATCH /api/admin/passengers/:id/crm.
+  crmTags String?
+
   bookings Booking[]
   employee Employee?
+  notifications Notification[]
+  supportTickets SupportTicket[]
+  crmNotes PassengerNote[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -375,6 +444,8 @@ model Booking {
   passengers BookingPassenger[]
   seatReservations SeatReservation[]
   tickets  Ticket[]
+  notifications Notification[]
+  supportTickets SupportTicket[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -601,4 +672,110 @@ model Expense {
 
   @@index([date])
   @@index([category])
+}
+
+// Phase 7 — the notification delivery log + in-app inbox (spec
+// Module L, roadmap §3: "Delivery log: channel, recipient,
+// template/event, status, provider reference"). ONE row per channel
+// attempt: an event to a passenger normally creates an IN_APP row
+// (the inbox entry; status SENT means it is stored and visible) and
+// an EMAIL row whose status tells the truth about the email attempt
+// (SENT / FAILED / NOT_CONFIGURED — see NotificationStatus). The
+// rendered subject/body are stored on the row, so the log is the
+// record of exactly what was (or was not) delivered. Relations use
+// onDelete: SetNull — a delivery log must survive the deletion of
+// the account or booking it refers to.
+model Notification {
+  id              String @id @default(uuid())
+  userId          String? // recipient account (passenger/guest record); null only for email-only recipients
+  recipientEmail  String // address the email channel targeted (snapshot at send time)
+  channel         NotificationChannel
+  event           NotificationEvent
+  subject         String
+  body            String
+  status          NotificationStatus @default(QUEUED)
+  provider        String? // email provider that handled the attempt ("NONE" | "HTTP"); null on IN_APP rows
+  providerReference String? // the provider's message id, when it returns one
+  failureReason   String? // why an attempt is FAILED / NOT_CONFIGURED, in plain words
+  bookingId       String?
+  flightId        String?
+  supportTicketId String?
+  readAt          DateTime? // IN_APP rows: when the recipient opened it
+  sentAt          DateTime? // when delivery actually happened (SENT rows only)
+
+  user          User?          @relation(fields: [userId], references: [id], onDelete: SetNull)
+  booking       Booking?       @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+  supportTicket SupportTicket? @relation(fields: [supportTicketId], references: [id], onDelete: SetNull)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId, createdAt])
+  @@index([bookingId])
+  @@index([event])
+  @@index([status])
+  @@index([supportTicketId])
+}
+
+// Phase 7 — support tickets (spec Module K, roadmap §3). A passenger
+// opens a ticket of one SupportTicketType, optionally linked to one
+// of their bookings; the conversation lives in SupportMessage rows.
+// Status workflow: OPEN → IN_PROGRESS (first staff reply) →
+// RESOLVED → CLOSED; a passenger reply on a RESOLVED/CLOSED ticket
+// reopens it (status back to OPEN) so a conversation is never a
+// dead end.
+model SupportTicket {
+  id        String @id @default(uuid())
+  reference String @unique // SUP-XXXXXX (src/support.ts)
+  userId    String
+  bookingId String?
+  type      SupportTicketType
+  subject   String
+  status    SupportTicketStatus @default(OPEN)
+
+  user    User     @relation(fields: [userId], references: [id])
+  booking Booking? @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+  messages SupportMessage[]
+  notifications Notification[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+  @@index([status])
+  @@index([bookingId])
+}
+
+// Phase 7 — one message in a support conversation (Module K's
+// communication log). authorId is the User id of the writer
+// (passenger or staff); authorRole snapshots their role so the log
+// stays readable if the account's role later changes.
+model SupportMessage {
+  id         String @id @default(uuid())
+  ticketId   String
+  authorId   String
+  authorRole String?
+  body       String
+
+  ticket SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@index([ticketId, createdAt])
+}
+
+// Phase 7 — internal CRM notes on a passenger (spec Module K/D:
+// staff-only working notes; never exposed to the passenger). author
+// is the actor string, same convention as AuditLog.actor.
+model PassengerNote {
+  id          String @id @default(uuid())
+  passengerId String
+  author      String
+  body        String
+
+  passenger User @relation(fields: [passengerId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+
+  @@index([passengerId, createdAt])
 }

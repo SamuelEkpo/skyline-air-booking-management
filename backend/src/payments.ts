@@ -32,6 +32,7 @@ import { createHmac, timingSafeEqual } from "crypto";
 import { prisma } from "./prisma";
 import { recordAudit } from "./audit";
 import { roundMoney } from "./reservations";
+import { notifyBooking } from "./notifications";
 
 export type VerifyOutcome = "PAID" | "FAILED" | "PENDING";
 export type RefundOutcome = "PROCESSED" | "PENDING" | "FAILED" | "NOT_REQUIRED";
@@ -315,6 +316,20 @@ export async function applyVerifiedPayment(
       entityId: payment.id,
       metadata: { bookingId: payment.bookingId, provider: payment.provider, providerReference: payment.providerReference },
     });
+    // Phase 7 (Module L): the payment-received notification fires
+    // here — inside the single verified funnel — so it can only ever
+    // follow a genuinely verified payment, exactly like the PAID
+    // state itself. notify() never throws.
+    const paidBooking = await prisma.booking.findUnique({
+      where: { id: payment.bookingId },
+      include: {
+        user: true,
+        flight: true,
+        payments: { orderBy: { createdAt: "desc" }, take: 1 },
+        tickets: true,
+      },
+    });
+    if (paidBooking) await notifyBooking(paidBooking, "PAYMENT_RECEIVED");
     return { applied: true, status: "PAID" };
   }
   // verified.outcome === "FAILED"

@@ -112,6 +112,11 @@ export const ROLE_PERMISSIONS: Record<Role, Permission[]> = {
   CUSTOMER_SERVICE_REPRESENTATIVE: [
     "support:manage", "bookings:read-all", "bookings:cancel-any",
     "passengers:read", "tickets:read", "refunds:request",
+    // Phase 7 (Module K): CRM notes and tags on a passenger are core
+    // customer-service work, so the CSR role holds the passenger
+    // write atom for those endpoints (notes/tags only — the atom
+    // gates no other route).
+    "passengers:write",
   ],
   PILOT: ["flights:read", "bookings:read-own"],
   CABIN_CREW: ["flights:read", "bookings:read-own"],

@@ -546,3 +546,117 @@ or the production database.
    production `DATABASE_URL`; run `prisma migrate deploy`.
 5. Decide roadmap §6.5 (pay-gating vs pay-later) before any public
    launch; go live with `sk_live_…` only after 1–4 check out.
+
+## Phase 7 — Customer service: notification engine (Module L) + support/CRM (Module K)
+
+Built 2026-12-04 on branch `phase7-notifications-crm` (from
+`phase6-finance`). One migration
+(`20261204083939_phase7_notifications_crm`) adds the `Notification`,
+`SupportTicket`, `SupportMessage` and `PassengerNote` models, four
+enums (NotificationChannel/Event/Status, SupportTicketType/Status)
+and a `User.crmTags` column (JSON-encoded array — tags are staff
+metadata; a tag table would be an unnecessary table, spec §12.5).
+
+### 1. Notification engine (roadmap §5 Phase 7 item 1; `src/notifications.ts`)
+
+- Event-driven: booking create (BOOKING_CONFIRMED + TICKET_ISSUED),
+  verified payment inside `applyVerifiedPayment` (PAYMENT_RECEIVED —
+  the same single funnel as the PAID state itself, so the
+  notification can only follow a genuinely verified payment),
+  booking cancel (BOOKING_CANCELLED), flight status transitions
+  (FLIGHT_STATUS_CHANGED to every live booking's booker; the
+  idempotent no-op path returns before notifying), refund settlement
+  via approve + webhook (REFUND_PROCESSED), support events
+  (SUPPORT_TICKET_CREATED / _UPDATED), and check-in-opened via a
+  staff-triggered idempotent dispatch
+  (`POST /api/admin/notifications/dispatch-check-in-opened`) that
+  scans CONFIRMED bookings whose Phase 5 check-in window is OPEN and
+  not yet notified. A production scheduler/queue would call the same
+  dispatch function — the Redis/queue step is documented as open in
+  the roadmap rather than faked.
+- One `Notification` row per channel attempt. IN_APP rows are the
+  passenger inbox (`GET /api/auth/notifications`,
+  `PATCH /api/auth/notifications/:id/read`); EMAIL rows go through a
+  pluggable `EmailProvider` interface selected by env, mirroring the
+  payment layer: `HttpEmailProvider` (generic JSON send API —
+  POST {from,to,subject,text} with a Bearer key; the mainstream
+  providers' shape) when `EMAIL_PROVIDER=http` with
+  `EMAIL_API_URL`/`EMAIL_API_KEY`/`EMAIL_FROM` set, otherwise the
+  honest no-send default.
+- **Honesty:** an email row is SENT only when the provider accepted
+  the message (provider name + message id stored); NOT_CONFIGURED
+  (with the reason spelled out) when no provider is configured —
+  the state today, because the provider choice is Samuel's (§6.3);
+  FAILED with the provider's error otherwise. `notify()` never
+  throws, so notification problems can't break bookings/payments
+  (same contract as `recordAudit`).
+- The deferred Phase 5 ticket delivery is wired through the
+  TICKET_ISSUED email (ticket numbers + PDF path + honest
+  not-yet-valid wording while payment is uncollected): it activates
+  the day a provider is configured, no further code needed.
+- Staff read the full delivery log at `GET /api/admin/notifications`
+  (support:manage; filter by channel/event/status; audit-logged).
+- SMS/WhatsApp: enum values exist for the spec's channel
+  abstraction; no provider implements them and no code creates such
+  rows.
+
+### 2. Support system (Module K; `src/support.ts` + routes in `src/app.ts`)
+
+- One `SupportTicket` table (SUP-XXXXXX references) discriminated by
+  `type` (ENQUIRY, COMPLAINT, FEEDBACK, LOST_BAGGAGE, REFUND_REQUEST,
+  BOOKING_ASSISTANCE, OTHER) — the roadmap's "one table, not five" —
+  with the conversation in `SupportMessage` rows (author role
+  snapshotted). Optional booking linkage, validated as the
+  passenger's OWN booking.
+- Passenger surface (account JWT): create/list/view/reply under
+  `/api/support/tickets…`. Staff surface (support:manage): queue,
+  detail, status PATCH under `/api/admin/support/tickets…`.
+  Workflow: OPEN → IN_PROGRESS (first staff reply) → RESOLVED →
+  CLOSED; a passenger reply on RESOLVED/CLOSED reopens to OPEN.
+  Staff replies and status changes notify the passenger
+  (SUPPORT_TICKET_UPDATED). Non-owners get 404 (no existence leak).
+- Frontend: passengers get an inbox + support section on /account
+  (create, thread, reply); staff roles holding support:manage see
+  the shared queue on /account too (replies are account-based, so
+  that is where a CSR actually answers); the admin-key dashboard
+  shows the queue, threads and status controls and says plainly
+  that replies happen from the signed-in staff account.
+
+### 3. CRM views (Modules D/K)
+
+- `GET /api/admin/passengers/:id/profile` (passengers:read,
+  audit-logged): bookings count + per-status counts, money actually
+  collected (PAID payments grouped by currency), ticket count, open
+  support tickets, recent bookings, recent support tickets — all
+  aggregated from the real rows, nothing hardcoded.
+- Internal notes (`PassengerNote`; GET passengers:read, POST
+  passengers:write) and CRM tags (PATCH …/crm, passengers:write;
+  ≤10 tags, normalised). Notes/tags are never exposed to passengers.
+- RBAC change (deliberate, this phase): CUSTOMER_SERVICE_REPRESENTATIVE
+  gained `passengers:write` — CRM notes/tags are core CSR work and
+  the atom gates no other route. The rbac unit pins were checked:
+  no denial pin covers that pair.
+- Admin UI: CRM profile panel from the passengers table (stats,
+  tags editor, notes, recent tickets), support queue section, and
+  the notification delivery log with the dispatch button.
+
+### Verification
+
+- Backend suite **159/159 against PostgreSQL** (145 + 14 new in
+  `tests/phase7.test.ts`: event→delivery per event type with a mock
+  transport and a local HTTP stub provider — no live calls;
+  NOT_CONFIGURED/FAILED truthfulness; inbox isolation; support
+  lifecycle + reopen; CSR permission tests; CRM aggregation/notes/
+  tags; refund-processed via a local stub gateway). Backend `tsc`,
+  frontend typecheck and frontend production build all pass.
+- OpenAPI inventory now pins **67 paths** (12 new).
+- `.env.example` documents the EMAIL_* variables (empty values).
+
+### Still open after Phase 7
+
+1. **Email provider choice (§6.3) — Samuel.** Until then, emails
+   are recorded NOT_CONFIGURED and not sent; in-app delivery works.
+2. Background scheduler/queue for automatic check-in-opened
+   dispatch (the endpoint + engine function are the workload it
+   would run).
+3. SMS/WhatsApp providers (channel abstraction is in place).

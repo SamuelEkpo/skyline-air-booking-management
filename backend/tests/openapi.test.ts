@@ -63,6 +63,19 @@ const EXPECTED_PATHS: Record<string, string[]> = {
   "/api/admin/refunds": ["get", "post"],
   "/api/admin/refunds/{id}/approve": ["post"],
   "/api/admin/refunds/{id}/reject": ["post"],
+  // Phase 7 — notifications (Module L), support + CRM (Module K).
+  "/api/auth/notifications": ["get"],
+  "/api/auth/notifications/{id}/read": ["patch"],
+  "/api/support/tickets": ["get", "post"],
+  "/api/support/tickets/{id}": ["get"],
+  "/api/support/tickets/{id}/messages": ["post"],
+  "/api/admin/support/tickets": ["get"],
+  "/api/admin/support/tickets/{id}": ["get", "patch"],
+  "/api/admin/notifications": ["get"],
+  "/api/admin/notifications/dispatch-check-in-opened": ["post"],
+  "/api/admin/passengers/{id}/profile": ["get"],
+  "/api/admin/passengers/{id}/notes": ["get", "post"],
+  "/api/admin/passengers/{id}/crm": ["patch"],
 };
 
 describe("GET /openapi.json", () => {

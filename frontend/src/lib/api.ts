@@ -514,6 +514,87 @@ export function airportCity(airports: Airport[], code: string): string {
   return airports.find((a) => a.code === code)?.city ?? code;
 }
 
+// Phase 7 — notifications (Module L), support + CRM (Module K).
+export type NotificationRecord = {
+  id: string;
+  userId: string | null;
+  recipientEmail: string;
+  channel: string; // IN_APP | EMAIL | SMS | WHATSAPP
+  event: string;
+  subject: string;
+  body: string;
+  status: string; // QUEUED | SENT | FAILED | NOT_CONFIGURED
+  provider: string | null;
+  providerReference: string | null;
+  failureReason: string | null;
+  bookingId: string | null;
+  flightId: string | null;
+  supportTicketId: string | null;
+  readAt: string | null;
+  sentAt: string | null;
+  createdAt: string;
+};
+
+export const SUPPORT_TICKET_TYPES = [
+  "ENQUIRY", "COMPLAINT", "FEEDBACK", "LOST_BAGGAGE", "REFUND_REQUEST", "BOOKING_ASSISTANCE", "OTHER",
+] as const;
+
+export const SUPPORT_TICKET_STATUSES = ["OPEN", "IN_PROGRESS", "RESOLVED", "CLOSED"] as const;
+
+export type SupportMessage = {
+  id: string;
+  authorId: string;
+  authorRole: string | null;
+  body: string;
+  createdAt: string;
+};
+
+export type SupportTicket = {
+  id: string;
+  reference: string;
+  type: string;
+  subject: string;
+  status: string;
+  passenger: { id: string; firstName: string; lastName: string; email: string } | null;
+  bookingReference: string | null;
+  bookingId: string | null;
+  messages?: SupportMessage[];
+  messageCount?: number;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type PassengerNote = {
+  id: string;
+  author: string;
+  body: string;
+  createdAt: string;
+};
+
+export type PassengerProfile = {
+  passenger: {
+    id: string;
+    firstName: string;
+    lastName: string;
+    email: string;
+    role: string;
+    phone: string | null;
+    hasAccount: boolean;
+    crmTags: string[];
+    createdAt: string;
+  };
+  stats: {
+    bookingsCount: number;
+    bookingsByStatus: Record<string, number>;
+    totalPaid: { currency: string; amount: string }[];
+    ticketsCount: number;
+    openSupportTickets: number;
+  };
+  recentBookings: Booking[];
+  supportTickets: SupportTicket[];
+  notes: PassengerNote[];
+};
+
 export async function fetchAirports(): Promise<Airport[]> {
   try {
     const res = await fetch(`${API}/api/airports`);

@@ -11,7 +11,11 @@ import {
   EMPLOYEE_CATEGORIES,
   EMPLOYEE_STATUSES,
   Employee,
+  NotificationRecord,
+  PassengerProfile,
   STAFF_ROLES,
+  SUPPORT_TICKET_STATUSES,
+  SupportTicket,
   api,
   fareClassLabel,
   fetchAirports,
@@ -78,6 +82,19 @@ export default function AdminPage() {
   const [selectedPassenger, setSelectedPassenger] = useState<AdminPassenger | null>(null);
   const [passengerBookings, setPassengerBookings] = useState<Booking[] | null>(null);
   const [passengerBookingsError, setPassengerBookingsError] = useState<string | null>(null);
+  // Phase 7 — support queue (Module K), notification delivery log
+  // (Module L) and the CRM profile panel. Each rides under its own
+  // permission gate and stays hidden when the credential lacks it.
+  const [supportTickets, setSupportTickets] = useState<SupportTicket[]>([]);
+  const [supportVisible, setSupportVisible] = useState(false);
+  const [openSupport, setOpenSupport] = useState<SupportTicket | null>(null);
+  const [supportError, setSupportError] = useState<string | null>(null);
+  const [deliveryLog, setDeliveryLog] = useState<NotificationRecord[]>([]);
+  const [dispatchNotice, setDispatchNotice] = useState<string | null>(null);
+  const [crmProfile, setCrmProfile] = useState<PassengerProfile | null>(null);
+  const [crmError, setCrmError] = useState<string | null>(null);
+  const [crmNoteDraft, setCrmNoteDraft] = useState("");
+  const [crmTagsDraft, setCrmTagsDraft] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   // Phase 3: the dashboard sits behind the admin key. The key is kept in
@@ -146,6 +163,19 @@ export default function AdminPage() {
       } catch {
         setPassengers([]);
       }
+      // Phase 7: the support queue + notification delivery log ride
+      // under support:manage — hidden (not an error) without it.
+      try {
+        const q = await api<{ tickets: SupportTicket[] }>("/api/admin/support/tickets?limit=50");
+        setSupportTickets(q.tickets);
+        setSupportVisible(true);
+        const log = await api<{ notifications: NotificationRecord[] }>("/api/admin/notifications?limit=50");
+        setDeliveryLog(log.notifications);
+      } catch {
+        setSupportTickets([]);
+        setSupportVisible(false);
+        setDeliveryLog([]);
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : "Could not load dashboard data.";
       if (message.toLowerCase().includes("admin key")) {
@@ -162,6 +192,11 @@ export default function AdminPage() {
         setPassengers([]);
         setSelectedPassenger(null);
         setPassengerBookings(null);
+        setSupportTickets([]);
+        setSupportVisible(false);
+        setOpenSupport(null);
+        setDeliveryLog([]);
+        setCrmProfile(null);
         setError("That admin key was not accepted. Please try again.");
       } else {
         setError(message);
@@ -197,6 +232,11 @@ export default function AdminPage() {
     setPassengers([]);
     setSelectedPassenger(null);
     setPassengerBookings(null);
+    setSupportTickets([]);
+    setSupportVisible(false);
+    setOpenSupport(null);
+    setDeliveryLog([]);
+    setCrmProfile(null);
     setLocked(true);
   }
 
@@ -269,6 +309,99 @@ export default function AdminPage() {
       setPassengerBookings(res.bookings);
     } catch (err) {
       setPassengerBookingsError(err instanceof Error ? err.message : "Could not load this passenger's bookings.");
+    }
+  }
+
+  // Phase 7 — CRM profile (Modules D/K): aggregates + notes + tags.
+  async function viewCrmProfile(p: AdminPassenger) {
+    setCrmError(null);
+    setCrmProfile(null);
+    setCrmNoteDraft("");
+    try {
+      const res = await api<PassengerProfile>(`/api/admin/passengers/${p.id}/profile`);
+      setCrmProfile(res);
+      setCrmTagsDraft(res.passenger.crmTags.join(", "));
+    } catch (err) {
+      setCrmError(err instanceof Error ? err.message : "Could not load the CRM profile.");
+    }
+  }
+
+  async function addCrmNote(e: React.FormEvent) {
+    e.preventDefault();
+    if (!crmProfile || !crmNoteDraft.trim()) return;
+    setCrmError(null);
+    try {
+      await api(`/api/admin/passengers/${crmProfile.passenger.id}/notes`, {
+        method: "POST",
+        body: JSON.stringify({ body: crmNoteDraft }),
+      });
+      const p = passengers.find((x) => x.id === crmProfile.passenger.id);
+      if (p) await viewCrmProfile(p);
+    } catch (err) {
+      setCrmError(err instanceof Error ? err.message : "Could not add the note.");
+    }
+  }
+
+  async function saveCrmTags(e: React.FormEvent) {
+    e.preventDefault();
+    if (!crmProfile) return;
+    setCrmError(null);
+    try {
+      const tags = crmTagsDraft.split(",").map((t) => t.trim()).filter(Boolean);
+      const res = await api<{ crmTags: string[] }>(`/api/admin/passengers/${crmProfile.passenger.id}/crm`, {
+        method: "PATCH",
+        body: JSON.stringify({ tags }),
+      });
+      setCrmProfile({ ...crmProfile, passenger: { ...crmProfile.passenger, crmTags: res.crmTags } });
+      setCrmTagsDraft(res.crmTags.join(", "));
+    } catch (err) {
+      setCrmError(err instanceof Error ? err.message : "Could not save the tags.");
+    }
+  }
+
+  // Phase 7 — support queue actions (Module K).
+  async function openSupportTicket(id: string) {
+    setSupportError(null);
+    try {
+      const res = await api<{ ticket: SupportTicket }>(`/api/admin/support/tickets/${id}`);
+      setOpenSupport(res.ticket);
+    } catch (err) {
+      setSupportError(err instanceof Error ? err.message : "Could not open that ticket.");
+    }
+  }
+
+  // Note: conversation replies are posted from a signed-in staff
+  // account (the message endpoint is account-based), so this
+  // key-based dashboard offers the queue, the thread and status
+  // changes — the reply itself happens on the account page when a
+  // CSR is signed in there. Nothing here pretends otherwise.
+  async function setSupportStatus(status: string) {
+    if (!openSupport) return;
+    setSupportError(null);
+    try {
+      const res = await api<{ ticket: SupportTicket }>(`/api/admin/support/tickets/${openSupport.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ status }),
+      });
+      setOpenSupport(res.ticket);
+      setSupportTickets((prev) => prev.map((t) => (t.id === res.ticket.id ? { ...t, status: res.ticket.status, updatedAt: res.ticket.updatedAt } : t)));
+    } catch (err) {
+      setSupportError(err instanceof Error ? err.message : "Could not change the ticket status.");
+    }
+  }
+
+  async function runCheckInDispatch() {
+    setDispatchNotice(null);
+    try {
+      const res = await api<{ created: number; bookingsChecked: number }>(
+        "/api/admin/notifications/dispatch-check-in-opened",
+        { method: "POST", body: JSON.stringify({}) },
+      );
+      setDispatchNotice(`Dispatch ran: ${res.created} check-in-opened notification(s) created across ${res.bookingsChecked} confirmed booking(s).`);
+      const log = await api<{ notifications: NotificationRecord[] }>("/api/admin/notifications?limit=50");
+      setDeliveryLog(log.notifications);
+    } catch (err) {
+      setDispatchNotice(err instanceof Error ? err.message : "Dispatch failed.");
     }
   }
 
@@ -747,6 +880,13 @@ export default function AdminPage() {
                       onClick={() => void viewPassengerBookings(p)}
                     >
                       {selectedPassenger?.id === p.id ? "Reload bookings" : "View bookings"}
+                    </button>{" "}
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => void viewCrmProfile(p)}
+                    >
+                      CRM profile
                     </button>
                   </td>
                 </tr>
@@ -820,6 +960,257 @@ export default function AdminPage() {
           )}
           <p style={{ padding: "0 1.2rem 0.8rem", color: "var(--muted)", fontSize: "0.88rem" }}>
             Viewing a passenger&apos;s bookings is permission-gated (passengers:read) and recorded in the audit log.
+          </p>
+        </section>
+      )}
+
+      {(crmProfile || crmError) && (
+        <section className="table-wrap">
+          <h3>CRM profile</h3>
+          <div style={{ padding: "0 1.2rem 1rem" }}>
+            {crmError && <div className="error-box">{crmError}</div>}
+            {crmProfile && (
+              <>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", flexWrap: "wrap", gap: "0.5rem" }}>
+                  <h4 style={{ margin: "0.4rem 0" }}>
+                    {crmProfile.passenger.firstName} {crmProfile.passenger.lastName}
+                    <span style={{ color: "var(--muted)", fontWeight: 400 }}> ({crmProfile.passenger.email})</span>
+                  </h4>
+                  <button type="button" className="btn btn-ghost btn-sm" onClick={() => setCrmProfile(null)}>
+                    Close
+                  </button>
+                </div>
+                <p style={{ color: "var(--muted)", margin: "0.3rem 0 0.8rem" }}>
+                  {crmProfile.stats.bookingsCount} booking(s)
+                  {Object.entries(crmProfile.stats.bookingsByStatus).map(([s, c]) => ` · ${c} ${s}`).join("")}
+                  {" · "}
+                  {crmProfile.stats.ticketsCount} ticket(s) · {crmProfile.stats.openSupportTickets} open support ticket(s)
+                  {crmProfile.stats.totalPaid.length > 0
+                    ? ` · Collected: ${crmProfile.stats.totalPaid.map((t) => formatMoney(t.amount, t.currency)).join(", ")}`
+                    : " · No payments collected yet"}
+                </p>
+                <form onSubmit={saveCrmTags} style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", alignItems: "center", marginBottom: "0.8rem" }}>
+                  <label className="field" style={{ flex: "1 1 260px", margin: 0 }}>
+                    CRM tags (comma-separated)
+                    <input value={crmTagsDraft} onChange={(e) => setCrmTagsDraft(e.target.value)} placeholder="VIP, FREQUENT_FLYER" />
+                  </label>
+                  <button type="submit" className="btn btn-primary btn-sm">
+                    Save tags
+                  </button>
+                </form>
+                <div style={{ display: "grid", gap: "0.8rem" }}>
+                  <div>
+                    <strong style={{ fontSize: "0.92rem" }}>Internal notes</strong>
+                    {crmProfile.notes.length === 0 && (
+                      <p style={{ color: "var(--muted)", margin: "0.3rem 0" }}>No notes yet.</p>
+                    )}
+                    <ul style={{ margin: "0.3rem 0", paddingLeft: "1.1rem" }}>
+                      {crmProfile.notes.map((n) => (
+                        <li key={n.id}>
+                          {n.body}{" "}
+                          <span style={{ color: "var(--muted)", fontSize: "0.82rem" }}>
+                            — {n.author}, {formatDate(n.createdAt)}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                    <form onSubmit={addCrmNote} style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+                      <input
+                        value={crmNoteDraft}
+                        onChange={(e) => setCrmNoteDraft(e.target.value)}
+                        placeholder="Add an internal note (never shown to the passenger)…"
+                        style={{ flex: "1 1 300px" }}
+                        maxLength={2000}
+                        required
+                      />
+                      <button type="submit" className="btn btn-ghost btn-sm">
+                        Add note
+                      </button>
+                    </form>
+                  </div>
+                  <div>
+                    <strong style={{ fontSize: "0.92rem" }}>Recent support tickets</strong>
+                    {crmProfile.supportTickets.length === 0 && (
+                      <p style={{ color: "var(--muted)", margin: "0.3rem 0" }}>None.</p>
+                    )}
+                    <ul style={{ margin: "0.3rem 0", paddingLeft: "1.1rem" }}>
+                      {crmProfile.supportTickets.map((t) => (
+                        <li key={t.id}>
+                          {t.reference} — {t.subject}{" "}
+                          <span className="badge badge-amber">{t.status}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+        </section>
+      )}
+
+      {supportVisible && (
+        <section className="table-wrap">
+          <h3>Support queue ({supportTickets.length})</h3>
+          {supportError && (
+            <div style={{ padding: "0 1.2rem" }}>
+              <div className="error-box">{supportError}</div>
+            </div>
+          )}
+          <table className="data">
+            <thead>
+              <tr>
+                <th>Reference</th>
+                <th>Passenger</th>
+                <th>Type</th>
+                <th>Subject</th>
+                <th>Booking</th>
+                <th>Status</th>
+                <th>Updated</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {supportTickets.map((t) => (
+                <tr key={t.id}>
+                  <td>
+                    <strong>{t.reference}</strong>
+                  </td>
+                  <td>
+                    {t.passenger ? `${t.passenger.firstName} ${t.passenger.lastName}` : "—"}
+                    {t.passenger && (
+                      <>
+                        <br />
+                        <span style={{ color: "var(--muted)", fontSize: "0.8rem" }}>{t.passenger.email}</span>
+                      </>
+                    )}
+                  </td>
+                  <td>{t.type}</td>
+                  <td>{t.subject}</td>
+                  <td>{t.bookingReference ?? "—"}</td>
+                  <td>{statusBadge(t.status)}</td>
+                  <td>{formatDate(t.updatedAt)}</td>
+                  <td>
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => void openSupportTicket(t.id)}>
+                      Open
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {supportTickets.length === 0 && <div className="empty-state">No support tickets yet.</div>}
+
+          {openSupport && (
+            <div style={{ padding: "0 1.2rem 1rem" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", flexWrap: "wrap", gap: "0.5rem" }}>
+                <h4 style={{ margin: "0.4rem 0" }}>
+                  {openSupport.reference} — {openSupport.subject}
+                </h4>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => setOpenSupport(null)}>
+                  Close
+                </button>
+              </div>
+              <div style={{ display: "flex", gap: "0.4rem", flexWrap: "wrap", marginBottom: "0.7rem" }}>
+                {SUPPORT_TICKET_STATUSES.map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    className={`btn btn-sm ${openSupport.status === s ? "btn-primary" : "btn-ghost"}`}
+                    onClick={() => void setSupportStatus(s)}
+                  >
+                    {s}
+                  </button>
+                ))}
+              </div>
+              <div style={{ display: "grid", gap: "0.6rem" }}>
+                {(openSupport.messages ?? []).map((m) => (
+                  <div key={m.id} style={{ fontSize: "0.93rem" }}>
+                    <strong>
+                      {openSupport.passenger && m.authorId === openSupport.passenger.id
+                        ? `${openSupport.passenger.firstName} ${openSupport.passenger.lastName}`
+                        : "Skyline Air support"}
+                    </strong>{" "}
+                    <span style={{ color: "var(--muted)", fontSize: "0.82rem" }}>
+                      {m.authorRole ?? ""} · {formatDate(m.createdAt)} · {formatTime(m.createdAt)}
+                    </span>
+                    <div style={{ whiteSpace: "pre-wrap" }}>{m.body}</div>
+                  </div>
+                ))}
+              </div>
+              <p style={{ color: "var(--muted)", fontSize: "0.88rem", marginTop: "0.7rem" }}>
+                Replies are posted from a signed-in staff account: a customer service representative
+                signs in on the account page, where this queue and the reply box are available.
+                Status changes made here notify the passenger immediately.
+              </p>
+            </div>
+          )}
+          <p style={{ padding: "0 1.2rem 0.8rem", color: "var(--muted)", fontSize: "0.88rem" }}>
+            Permission-gated (support:manage) and audit-logged. Booking-assistance actions (cancel /
+            modify) run from the bookings tools under the same RBAC.
+          </p>
+        </section>
+      )}
+
+      {supportVisible && (
+        <section className="table-wrap">
+          <h3>Notification delivery log ({deliveryLog.length})</h3>
+          <div style={{ padding: "0 1.2rem 0.8rem", display: "flex", gap: "0.6rem", alignItems: "center", flexWrap: "wrap" }}>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => void runCheckInDispatch()}>
+              Run check-in-opened dispatch
+            </button>
+            {dispatchNotice && <span style={{ fontSize: "0.9rem" }}>{dispatchNotice}</span>}
+          </div>
+          <table className="data">
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Event</th>
+                <th>Channel</th>
+                <th>Recipient</th>
+                <th>Status</th>
+                <th>Provider / detail</th>
+              </tr>
+            </thead>
+            <tbody>
+              {deliveryLog.map((n) => (
+                <tr key={n.id}>
+                  <td>
+                    {formatDate(n.createdAt)}
+                    <br />
+                    <span style={{ color: "var(--muted)", fontSize: "0.8rem" }}>{formatTime(n.createdAt)}</span>
+                  </td>
+                  <td>
+                    <code>{n.event}</code>
+                  </td>
+                  <td>{n.channel}</td>
+                  <td>{n.recipientEmail}</td>
+                  <td>
+                    {n.status === "SENT" ? (
+                      <span className="badge badge-green">SENT</span>
+                    ) : n.status === "FAILED" ? (
+                      <span className="badge badge-red">FAILED</span>
+                    ) : n.status === "NOT_CONFIGURED" ? (
+                      <span className="badge badge-amber">NOT CONFIGURED</span>
+                    ) : (
+                      <span className="badge badge-sky">{n.status}</span>
+                    )}
+                  </td>
+                  <td>
+                    <span style={{ color: "var(--muted)", fontSize: "0.85rem" }}>
+                      {n.channel === "EMAIL"
+                        ? `${n.provider ?? "—"}${n.providerReference ? ` · ${n.providerReference}` : ""}${n.failureReason ? ` · ${n.failureReason}` : ""}`
+                        : "in-app inbox"}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p style={{ padding: "0 1.2rem 0.8rem", color: "var(--muted)", fontSize: "0.88rem" }}>
+            Statuses are truthful: NOT CONFIGURED means no email provider is configured, so the email
+            was not sent (provider choice pending — roadmap §6.3). In-app notifications are delivered
+            to the passenger&apos;s account inbox.
           </p>
         </section>
       )}
