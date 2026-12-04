@@ -24,6 +24,24 @@ import {
   actorMayManageSuperAdmin,
 } from "./employees";
 import { openApiSpec, docsHtml } from "./openapi";
+import {
+  FLIGHT_STATUSES,
+  isFlightStatus,
+  canTransitionFlight,
+  isAircraftStatus,
+  AIRCRAFT_UNASSIGNABLE,
+  isMaintenanceKind,
+  normalizeAirportCode,
+  FLIGHT_NUMBER_RE,
+  isCrewRole,
+  CREW_QUALIFICATIONS,
+  MAX_DUTY_MINUTES_PER_24H,
+  airportJson,
+  routeJson,
+  aircraftJson,
+  maintenanceJson,
+  crewAssignmentJson,
+} from "./operations";
 
 export const app = express();
 // Phase 1 close-out hardening: secure headers (helmet) + CORS for the
@@ -101,7 +119,12 @@ function flightJson(f: any) {
     durationMinutes: Math.round((f.arrivalAt.getTime() - f.departureAt.getTime()) / 60000),
     price: money(f.price),
     currency: f.currency,
-    aircraft: aircraftFor(f),
+    // Phase 3: an assigned aircraft (fleet registry) wins; flights with
+    // no assignment keep the route-derived type string for display.
+    aircraft: f.aircraft ? `${f.aircraft.manufacturer} ${f.aircraft.model}` : aircraftFor(f),
+    aircraftId: f.aircraftId ?? null,
+    aircraftRegistration: f.aircraft?.registration ?? null,
+    routeId: f.routeId ?? null,
     totalSeats: f.totalSeats,
     availableSeats: f.availableSeats,
     status: f.status,
@@ -158,9 +181,13 @@ function bookingJson(b: any) {
 
 const bookingInclude = {
   user: true,
-  flight: true,
+  flight: { include: { aircraft: true } },
   payments: { orderBy: { createdAt: "desc" as const }, take: 1 },
 };
+
+// Flight reads that feed flightJson include the assigned aircraft so
+// the fleet assignment is visible wherever a flight is displayed.
+const flightInclude = { aircraft: true };
 
 app.get("/health", (_req: Request, res: Response) => {
   res.json({ status: "ok", service: "skyline-air-backend" });
@@ -178,25 +205,13 @@ app.get("/api/docs", (_req: Request, res: Response) => {
   res.type("html").send(docsHtml());
 });
 
-// Airport directory for the network Skyline Air serves in this build.
-// Codes match the seeded flight data; the frontend uses this to label
-// search fields and results (and falls back to its own copy offline).
-export const AIRPORTS = [
-  { code: "LOS", city: "Lagos", name: "Murtala Muhammed Intl", country: "Nigeria" },
-  { code: "ABV", city: "Abuja", name: "Nnamdi Azikiwe Intl", country: "Nigeria" },
-  { code: "PHC", city: "Port Harcourt", name: "Port Harcourt Intl", country: "Nigeria" },
-  { code: "KAN", city: "Kano", name: "Mallam Aminu Kano Intl", country: "Nigeria" },
-  { code: "ENU", city: "Enugu", name: "Akanu Ibiam Intl", country: "Nigeria" },
-  { code: "ACC", city: "Accra", name: "Kotoka Intl", country: "Ghana" },
-  { code: "LHR", city: "London", name: "Heathrow", country: "United Kingdom" },
-  { code: "DXB", city: "Dubai", name: "Dubai Intl", country: "UAE" },
-  { code: "JFK", city: "New York", name: "John F. Kennedy Intl", country: "United States" },
-  { code: "ATL", city: "Atlanta", name: "Hartsfield–Jackson Intl", country: "United States" },
-  { code: "JNB", city: "Johannesburg", name: "O.R. Tambo Intl", country: "South Africa" },
-];
-
-app.get("/api/airports", (_req: Request, res: Response) => {
-  res.json({ airports: AIRPORTS });
+// Airport directory (Phase 3, Module H): served from the Airport table
+// (seeded with the same 11 airports the hard-coded directory listed).
+// The frontend uses this to label search fields and results (and falls
+// back to its own copy offline).
+app.get("/api/airports", async (_req: Request, res: Response) => {
+  const airports = await prisma.airport.findMany({ orderBy: { code: "asc" } });
+  res.json({ airports: airports.map(airportJson) });
 });
 
 // ---------------------------------------------------------------------------
@@ -285,6 +300,7 @@ async function searchFlights(origin: string, destination: string, dateStr: strin
       status: { not: "CANCELLED" },
     },
     orderBy: { departureAt: "asc" },
+    include: flightInclude,
   });
   return flights;
 }
@@ -330,7 +346,7 @@ app.get("/api/flights/search", async (req: Request, res: Response) => {
 });
 
 app.get("/api/flights/:id", async (req: Request, res: Response) => {
-  const flight = await prisma.flight.findUnique({ where: { id: req.params.id } });
+  const flight = await prisma.flight.findUnique({ where: { id: req.params.id }, include: flightInclude });
   if (!flight) return error(res, 404, "FLIGHT_NOT_FOUND", "No flight exists with that id.");
   return res.json(flightJson(flight));
 });
@@ -552,7 +568,7 @@ app.post("/api/bookings/:reference/check-in", async (req: Request, res: Response
 
 app.get("/api/admin/stats", requireAdminOrPermission("admin:dashboard"), async (_req: Request, res: Response) => {
   const now = new Date();
-  const [flights, bookings, passengers, revenueAgg, seatsAgg, byStatus, routeGroups] =
+  const [flights, bookings, passengers, revenueAgg, seatsAgg, byStatus, routeGroups, aircraftCounts] =
     await Promise.all([
       prisma.flight.findMany(),
       prisma.booking.count(),
@@ -575,6 +591,7 @@ app.get("/api/admin/stats", requireAdminOrPermission("admin:dashboard"), async (
         orderBy: { _count: { flightId: "desc" } },
         take: 5,
       }),
+      prisma.aircraft.groupBy({ by: ["status"], _count: { _all: true } }),
     ]);
 
   const totalCapacity = flights.reduce((s, f) => s + f.totalSeats, 0);
@@ -604,6 +621,10 @@ app.get("/api/admin/stats", requireAdminOrPermission("admin:dashboard"), async (
       // build — this is booking value, not collected revenue.
       bookedRevenue: money(revenueAgg._sum.totalAmount ?? 0),
       currency: flights[0]?.currency ?? "NGN",
+      // Fleet (Module A/G): real counts from the aircraft registry.
+      aircraft: aircraftCounts.reduce((s, g) => s + g._count._all, 0),
+      aircraftAvailable: aircraftCounts.find((g) => g.status === "AVAILABLE")?._count._all ?? 0,
+      aircraftUnderMaintenance: aircraftCounts.find((g) => g.status === "UNDER_MAINTENANCE")?._count._all ?? 0,
     },
     occupancy: {
       capacity: totalCapacity,
@@ -619,7 +640,7 @@ app.get("/api/admin/stats", requireAdminOrPermission("admin:dashboard"), async (
 app.get("/api/admin/flights", requireAdminOrPermission("admin:dashboard"), async (_req: Request, res: Response) => {
   const flights = await prisma.flight.findMany({
     orderBy: { departureAt: "asc" },
-    include: { _count: { select: { bookings: true } } },
+    include: { _count: { select: { bookings: true } }, aircraft: true },
   });
   return res.json({
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -631,6 +652,617 @@ app.get("/api/admin/flights", requireAdminOrPermission("admin:dashboard"), async
         f.totalSeats > 0 ? Math.round(((f.totalSeats - f.availableSeats) / f.totalSeats) * 1000) / 10 : 0,
     })),
   });
+});
+
+// ---------------------------------------------------------------------------
+// Airline operations (Phase 3): airports & routes as data (Module H),
+// aircraft fleet + maintenance (Module G), flight CRUD + status
+// transitions (Module B), and crew assignments (Module I).
+//
+// All routes sit behind requireAdminOrPermission with the module's own
+// permission (airports:write / routes:write / fleet:* / maintenance:* /
+// flights:write / flights:status / crew:assign); the shared admin key
+// is accepted as on every /api/admin/* route. Mutations are
+// audit-logged. Flight statuses are schedule records entered by staff —
+// NOT live aircraft tracking (spec Module B).
+// ---------------------------------------------------------------------------
+
+async function auditOps(req: Request, action: string, entity: string, entityId: string | null, metadata?: Record<string, unknown>) {
+  const { actor, actorRole } = auditActor(req);
+  await recordAudit({ actor, actorRole, action, entity, entityId, metadata: metadata ?? null });
+}
+
+// --- Airports (Module H) ---------------------------------------------------
+
+app.get("/api/admin/airports", requireAdminOrPermission("airports:write"), async (_req: Request, res: Response) => {
+  const airports = await prisma.airport.findMany({ orderBy: { code: "asc" } });
+  return res.json({ airports: airports.map(airportJson) });
+});
+
+app.post("/api/admin/airports", requireAdminOrPermission("airports:write"), async (req: Request, res: Response) => {
+  const code = normalizeAirportCode(req.body?.code);
+  const { city, name, country } = req.body ?? {};
+  if (!code || !isNonEmptyString(city) || !isNonEmptyString(name) || !isNonEmptyString(country)) {
+    return error(res, 400, "VALIDATION_ERROR", "code (a valid 3-letter IATA code), city, name and country are required.");
+  }
+  const existing = await prisma.airport.findUnique({ where: { code } });
+  if (existing) return error(res, 409, "AIRPORT_CODE_TAKEN", `An airport with code ${code} already exists.`);
+  const airport = await prisma.airport.create({ data: { code, city, name, country } });
+  await auditOps(req, "airports.create", "Airport", airport.id, { code });
+  return res.status(201).json({ airport: airportJson(airport) });
+});
+
+app.patch("/api/admin/airports/:id", requireAdminOrPermission("airports:write"), async (req: Request, res: Response) => {
+  const existing = await prisma.airport.findUnique({ where: { id: req.params.id } });
+  if (!existing) return error(res, 404, "AIRPORT_NOT_FOUND", "No airport exists with that id.");
+  const { city, name, country } = req.body ?? {};
+  // The code itself is immutable: it is the natural key flights and
+  // routes reference, so renaming it would silently re-point history.
+  if (req.body?.code !== undefined && normalizeAirportCode(req.body.code) !== existing.code) {
+    return error(res, 400, "VALIDATION_ERROR", "Airport codes cannot be changed; create a new airport instead.");
+  }
+  if (
+    (city !== undefined && !isNonEmptyString(city)) ||
+    (name !== undefined && !isNonEmptyString(name)) ||
+    (country !== undefined && !isNonEmptyString(country))
+  ) {
+    return error(res, 400, "VALIDATION_ERROR", "city, name and country must be non-empty strings when provided.");
+  }
+  const data: Record<string, string> = {};
+  if (city !== undefined) data.city = city;
+  if (name !== undefined) data.name = name;
+  if (country !== undefined) data.country = country;
+  if (Object.keys(data).length === 0) return error(res, 400, "VALIDATION_ERROR", "No updatable fields were provided.");
+  const airport = await prisma.airport.update({ where: { id: existing.id }, data });
+  await auditOps(req, "airports.update", "Airport", airport.id, { code: airport.code, fields: Object.keys(data) });
+  return res.json({ airport: airportJson(airport) });
+});
+
+app.delete("/api/admin/airports/:id", requireAdminOrPermission("airports:write"), async (req: Request, res: Response) => {
+  const existing = await prisma.airport.findUnique({ where: { id: req.params.id } });
+  if (!existing) return error(res, 404, "AIRPORT_NOT_FOUND", "No airport exists with that id.");
+  const [routeCount, flightCount] = await Promise.all([
+    prisma.route.count({ where: { OR: [{ originCode: existing.code }, { destinationCode: existing.code }] } }),
+    prisma.flight.count({ where: { OR: [{ origin: existing.code }, { destination: existing.code }] } }),
+  ]);
+  if (routeCount > 0 || flightCount > 0) {
+    return error(res, 409, "AIRPORT_IN_USE", "This airport is referenced by routes or flights and cannot be deleted.");
+  }
+  await prisma.airport.delete({ where: { id: existing.id } });
+  await auditOps(req, "airports.delete", "Airport", existing.id, { code: existing.code });
+  return res.json({ deleted: true, code: existing.code });
+});
+
+// --- Routes (Module H) -----------------------------------------------------
+
+async function validateRoutePair(originCode: string | null, destinationCode: string | null, res: Response) {
+  if (!originCode || !destinationCode) {
+    error(res, 400, "VALIDATION_ERROR", "origin and destination must be valid 3-letter IATA codes.");
+    return null;
+  }
+  if (originCode === destinationCode) {
+    error(res, 400, "INVALID_ROUTE", "A route's origin and destination must be different airports.");
+    return null;
+  }
+  const [origin, destination] = await Promise.all([
+    prisma.airport.findUnique({ where: { code: originCode } }),
+    prisma.airport.findUnique({ where: { code: destinationCode } }),
+  ]);
+  if (!origin || !destination) {
+    error(res, 400, "VALIDATION_ERROR", "Both origin and destination must be airports that exist in the directory.");
+    return null;
+  }
+  return { origin, destination };
+}
+
+app.get("/api/admin/routes", requireAdminOrPermission("routes:write"), async (_req: Request, res: Response) => {
+  const routes = await prisma.route.findMany({ orderBy: [{ originCode: "asc" }, { destinationCode: "asc" }] });
+  return res.json({ routes: routes.map(routeJson) });
+});
+
+app.post("/api/admin/routes", requireAdminOrPermission("routes:write"), async (req: Request, res: Response) => {
+  const originCode = normalizeAirportCode(req.body?.origin);
+  const destinationCode = normalizeAirportCode(req.body?.destination);
+  const pair = await validateRoutePair(originCode, destinationCode, res);
+  if (!pair) return;
+  const { distanceKm, estimatedDurationMinutes, departureTerminal, arrivalTerminal } = req.body ?? {};
+  if (
+    !Number.isInteger(estimatedDurationMinutes) || estimatedDurationMinutes <= 0 ||
+    (distanceKm !== undefined && distanceKm !== null && (typeof distanceKm !== "number" || distanceKm <= 0)) ||
+    (departureTerminal !== undefined && departureTerminal !== null && typeof departureTerminal !== "string") ||
+    (arrivalTerminal !== undefined && arrivalTerminal !== null && typeof arrivalTerminal !== "string")
+  ) {
+    return error(res, 400, "VALIDATION_ERROR", "estimatedDurationMinutes must be a positive integer and distanceKm, when given, a positive number.");
+  }
+  const existing = await prisma.route.findUnique({
+    where: { originCode_destinationCode: { originCode: originCode!, destinationCode: destinationCode! } },
+  });
+  if (existing) return error(res, 409, "ROUTE_EXISTS", `A route ${originCode} → ${destinationCode} already exists.`);
+  const route = await prisma.route.create({
+    data: {
+      originCode: originCode!,
+      destinationCode: destinationCode!,
+      distanceKm: distanceKm ?? null,
+      estimatedDurationMinutes,
+      departureTerminal: departureTerminal ?? null,
+      arrivalTerminal: arrivalTerminal ?? null,
+      isInternational: pair.origin.country !== pair.destination.country,
+    },
+  });
+  await auditOps(req, "routes.create", "Route", route.id, { origin: originCode, destination: destinationCode });
+  return res.status(201).json({ route: routeJson(route) });
+});
+
+app.patch("/api/admin/routes/:id", requireAdminOrPermission("routes:write"), async (req: Request, res: Response) => {
+  const existing = await prisma.route.findUnique({ where: { id: req.params.id } });
+  if (!existing) return error(res, 404, "ROUTE_NOT_FOUND", "No route exists with that id.");
+  const body = req.body ?? {};
+  let originCode = existing.originCode;
+  let destinationCode = existing.destinationCode;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let pairCountries: { origin: any; destination: any } | null = null;
+  if (body.origin !== undefined || body.destination !== undefined) {
+    const pair = await validateRoutePair(
+      body.origin !== undefined ? normalizeAirportCode(body.origin) : existing.originCode,
+      body.destination !== undefined ? normalizeAirportCode(body.destination) : existing.destinationCode,
+      res,
+    );
+    if (!pair) return;
+    originCode = pair.origin.code;
+    destinationCode = pair.destination.code;
+    const clash = await prisma.route.findUnique({
+      where: { originCode_destinationCode: { originCode, destinationCode } },
+    });
+    if (clash && clash.id !== existing.id) {
+      return error(res, 409, "ROUTE_EXISTS", `A route ${originCode} → ${destinationCode} already exists.`);
+    }
+    pairCountries = { origin: pair.origin, destination: pair.destination };
+  }
+  const { distanceKm, estimatedDurationMinutes, departureTerminal, arrivalTerminal } = body;
+  if (
+    (estimatedDurationMinutes !== undefined && (!Number.isInteger(estimatedDurationMinutes) || estimatedDurationMinutes <= 0)) ||
+    (distanceKm !== undefined && distanceKm !== null && (typeof distanceKm !== "number" || distanceKm <= 0)) ||
+    (departureTerminal !== undefined && departureTerminal !== null && typeof departureTerminal !== "string") ||
+    (arrivalTerminal !== undefined && arrivalTerminal !== null && typeof arrivalTerminal !== "string")
+  ) {
+    return error(res, 400, "VALIDATION_ERROR", "estimatedDurationMinutes must be a positive integer and distanceKm, when given, a positive number.");
+  }
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const data: Record<string, any> = {};
+  if (body.origin !== undefined || body.destination !== undefined) {
+    data.originCode = originCode;
+    data.destinationCode = destinationCode;
+    data.isInternational = pairCountries!.origin.country !== pairCountries!.destination.country;
+  }
+  if (distanceKm !== undefined) data.distanceKm = distanceKm;
+  if (estimatedDurationMinutes !== undefined) data.estimatedDurationMinutes = estimatedDurationMinutes;
+  if (departureTerminal !== undefined) data.departureTerminal = departureTerminal;
+  if (arrivalTerminal !== undefined) data.arrivalTerminal = arrivalTerminal;
+  if (Object.keys(data).length === 0) return error(res, 400, "VALIDATION_ERROR", "No updatable fields were provided.");
+  const route = await prisma.route.update({ where: { id: existing.id }, data });
+  await auditOps(req, "routes.update", "Route", route.id, { fields: Object.keys(data) });
+  return res.json({ route: routeJson(route) });
+});
+
+app.delete("/api/admin/routes/:id", requireAdminOrPermission("routes:write"), async (req: Request, res: Response) => {
+  const existing = await prisma.route.findUnique({ where: { id: req.params.id } });
+  if (!existing) return error(res, 404, "ROUTE_NOT_FOUND", "No route exists with that id.");
+  // Flights keep their own origin/destination codes, so deleting a
+  // catalogue entry only unlinks them (routeId is set null by the
+  // update below) — it never deletes flight history.
+  await prisma.$transaction(async (tx) => {
+    await tx.flight.updateMany({ where: { routeId: existing.id }, data: { routeId: null } });
+    await tx.route.delete({ where: { id: existing.id } });
+  });
+  await auditOps(req, "routes.delete", "Route", existing.id, { origin: existing.originCode, destination: existing.destinationCode });
+  return res.json({ deleted: true, id: existing.id });
+});
+
+// --- Aircraft & maintenance (Module G) -------------------------------------
+
+const aircraftInclude = { maintenance: { orderBy: { dueAt: "asc" as const } } };
+
+app.get("/api/admin/aircraft", requireAdminOrPermission("fleet:read"), async (_req: Request, res: Response) => {
+  const aircraft = await prisma.aircraft.findMany({ orderBy: { registration: "asc" }, include: aircraftInclude });
+  return res.json({ aircraft: aircraft.map(aircraftJson) });
+});
+
+app.get("/api/admin/aircraft/:id", requireAdminOrPermission("fleet:read"), async (req: Request, res: Response) => {
+  const aircraft = await prisma.aircraft.findUnique({ where: { id: req.params.id }, include: aircraftInclude });
+  if (!aircraft) return error(res, 404, "AIRCRAFT_NOT_FOUND", "No aircraft exists with that id.");
+  return res.json({ aircraft: aircraftJson(aircraft), maintenance: (aircraft.maintenance ?? []).map(maintenanceJson) });
+});
+
+app.post("/api/admin/aircraft", requireAdminOrPermission("fleet:write"), async (req: Request, res: Response) => {
+  const { registration, model, manufacturer, category, totalSeats, cabinConfig, status } = req.body ?? {};
+  if (
+    !isNonEmptyString(registration) || !isNonEmptyString(model) || !isNonEmptyString(manufacturer) ||
+    !isNonEmptyString(category) || !Number.isInteger(totalSeats) || totalSeats <= 0 ||
+    (cabinConfig !== undefined && cabinConfig !== null && typeof cabinConfig !== "string") ||
+    (status !== undefined && !isAircraftStatus(status))
+  ) {
+    return error(res, 400, "VALIDATION_ERROR", "registration, model, manufacturer, category and a positive integer totalSeats are required; status must be a valid aircraft status when given.");
+  }
+  const reg = registration.trim().toUpperCase();
+  const existing = await prisma.aircraft.findUnique({ where: { registration: reg } });
+  if (existing) return error(res, 409, "REGISTRATION_TAKEN", `An aircraft with registration ${reg} already exists.`);
+  const aircraft = await prisma.aircraft.create({
+    data: { registration: reg, model, manufacturer, category, totalSeats, cabinConfig: cabinConfig ?? null, status: status ?? "AVAILABLE" },
+    include: aircraftInclude,
+  });
+  await auditOps(req, "fleet.create", "Aircraft", aircraft.id, { registration: reg });
+  return res.status(201).json({ aircraft: aircraftJson(aircraft) });
+});
+
+app.patch("/api/admin/aircraft/:id", requireAdminOrPermission("fleet:write"), async (req: Request, res: Response) => {
+  const existing = await prisma.aircraft.findUnique({ where: { id: req.params.id } });
+  if (!existing) return error(res, 404, "AIRCRAFT_NOT_FOUND", "No aircraft exists with that id.");
+  const { model, manufacturer, category, totalSeats, cabinConfig, status } = req.body ?? {};
+  if (req.body?.registration !== undefined && String(req.body.registration).trim().toUpperCase() !== existing.registration) {
+    return error(res, 400, "VALIDATION_ERROR", "Aircraft registration cannot be changed; register a new aircraft instead.");
+  }
+  if (
+    (model !== undefined && !isNonEmptyString(model)) ||
+    (manufacturer !== undefined && !isNonEmptyString(manufacturer)) ||
+    (category !== undefined && !isNonEmptyString(category)) ||
+    (totalSeats !== undefined && (!Number.isInteger(totalSeats) || totalSeats <= 0)) ||
+    (cabinConfig !== undefined && cabinConfig !== null && typeof cabinConfig !== "string") ||
+    (status !== undefined && !isAircraftStatus(status))
+  ) {
+    return error(res, 400, "VALIDATION_ERROR", "Provided fields must be valid: model/manufacturer/category non-empty, totalSeats a positive integer, status a valid aircraft status.");
+  }
+  // Capacity guard: an aircraft cannot shrink below the largest flight
+  // already assigned to it.
+  if (totalSeats !== undefined && totalSeats !== existing.totalSeats) {
+    const biggest = await prisma.flight.findFirst({
+      where: { aircraftId: existing.id },
+      orderBy: { totalSeats: "desc" },
+      select: { totalSeats: true },
+    });
+    if (biggest && totalSeats < biggest.totalSeats) {
+      return error(res, 409, "AIRCRAFT_CAPACITY_CONFLICT", `This aircraft is assigned to a flight with ${biggest.totalSeats} seats and cannot shrink below that.`);
+    }
+  }
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const data: Record<string, any> = {};
+  if (model !== undefined) data.model = model;
+  if (manufacturer !== undefined) data.manufacturer = manufacturer;
+  if (category !== undefined) data.category = category;
+  if (totalSeats !== undefined) data.totalSeats = totalSeats;
+  if (cabinConfig !== undefined) data.cabinConfig = cabinConfig;
+  if (status !== undefined) data.status = status;
+  if (Object.keys(data).length === 0) return error(res, 400, "VALIDATION_ERROR", "No updatable fields were provided.");
+  const aircraft = await prisma.aircraft.update({ where: { id: existing.id }, data, include: aircraftInclude });
+  await auditOps(req, "fleet.update", "Aircraft", aircraft.id, { registration: aircraft.registration, fields: Object.keys(data) });
+  return res.json({ aircraft: aircraftJson(aircraft) });
+});
+
+app.get("/api/admin/aircraft/:id/maintenance", requireAdminOrPermission("maintenance:read"), async (req: Request, res: Response) => {
+  const aircraft = await prisma.aircraft.findUnique({ where: { id: req.params.id } });
+  if (!aircraft) return error(res, 404, "AIRCRAFT_NOT_FOUND", "No aircraft exists with that id.");
+  const records = await prisma.aircraftMaintenanceRecord.findMany({
+    where: { aircraftId: aircraft.id },
+    orderBy: { dueAt: "asc" },
+  });
+  return res.json({ aircraft: aircraftJson({ ...aircraft, maintenance: records }), maintenance: records.map(maintenanceJson) });
+});
+
+app.post("/api/admin/aircraft/:id/maintenance", requireAdminOrPermission("maintenance:write"), async (req: Request, res: Response) => {
+  const aircraft = await prisma.aircraft.findUnique({ where: { id: req.params.id } });
+  if (!aircraft) return error(res, 404, "AIRCRAFT_NOT_FOUND", "No aircraft exists with that id.");
+  const { title, kind, dueAt, notes } = req.body ?? {};
+  const due = typeof dueAt === "string" ? new Date(dueAt) : null;
+  if (!isNonEmptyString(title) || !isMaintenanceKind(kind) || !due || Number.isNaN(due.getTime()) ||
+      (notes !== undefined && notes !== null && typeof notes !== "string")) {
+    return error(res, 400, "VALIDATION_ERROR", "title, a valid kind (SCHEDULED, INSPECTION or REPAIR) and a valid dueAt date are required.");
+  }
+  const record = await prisma.aircraftMaintenanceRecord.create({
+    data: { aircraftId: aircraft.id, title, kind, dueAt: due, notes: notes ?? null },
+  });
+  await auditOps(req, "maintenance.create", "AircraftMaintenanceRecord", record.id, { aircraftId: aircraft.id, registration: aircraft.registration });
+  return res.status(201).json({ maintenance: maintenanceJson(record) });
+});
+
+app.patch("/api/admin/maintenance/:id", requireAdminOrPermission("maintenance:write"), async (req: Request, res: Response) => {
+  const existing = await prisma.aircraftMaintenanceRecord.findUnique({ where: { id: req.params.id } });
+  if (!existing) return error(res, 404, "MAINTENANCE_NOT_FOUND", "No maintenance record exists with that id.");
+  const { title, kind, dueAt, notes, completed } = req.body ?? {};
+  const due = dueAt !== undefined ? (typeof dueAt === "string" ? new Date(dueAt) : null) : undefined;
+  if (
+    (title !== undefined && !isNonEmptyString(title)) ||
+    (kind !== undefined && !isMaintenanceKind(kind)) ||
+    (due !== undefined && (!due || Number.isNaN(due.getTime()))) ||
+    (notes !== undefined && notes !== null && typeof notes !== "string") ||
+    (completed !== undefined && typeof completed !== "boolean")
+  ) {
+    return error(res, 400, "VALIDATION_ERROR", "Provided fields must be valid: title non-empty, kind a valid maintenance kind, dueAt a valid date, completed a boolean.");
+  }
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const data: Record<string, any> = {};
+  if (title !== undefined) data.title = title;
+  if (kind !== undefined) data.kind = kind;
+  if (due !== undefined) data.dueAt = due;
+  if (notes !== undefined) data.notes = notes;
+  if (completed !== undefined) data.completedAt = completed ? (existing.completedAt ?? new Date()) : null;
+  if (Object.keys(data).length === 0) return error(res, 400, "VALIDATION_ERROR", "No updatable fields were provided.");
+  const record = await prisma.aircraftMaintenanceRecord.update({ where: { id: existing.id }, data });
+  await auditOps(req, "maintenance.update", "AircraftMaintenanceRecord", record.id, { fields: Object.keys(data) });
+  return res.json({ maintenance: maintenanceJson(record) });
+});
+
+// --- Flight CRUD + status transitions (Module B) ---------------------------
+
+// Shared create/edit validation. Returns either an error (already sent)
+// or the normalised values. `existing` is the flight being edited, or
+// null on create; fields left undefined on edit keep their values.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function validateFlightInput(req: Request, res: Response, existing: any) {
+  const body = req.body ?? {};
+  const merged = {
+    flightNumber: body.flightNumber !== undefined ? body.flightNumber : existing?.flightNumber,
+    airline: body.airline !== undefined ? body.airline : existing?.airline,
+    origin: body.origin !== undefined ? normalizeAirportCode(body.origin) : existing?.origin,
+    destination: body.destination !== undefined ? normalizeAirportCode(body.destination) : existing?.destination,
+    departureAt: body.departureAt !== undefined ? body.departureAt : existing?.departureAt?.toISOString(),
+    arrivalAt: body.arrivalAt !== undefined ? body.arrivalAt : existing?.arrivalAt?.toISOString(),
+    price: body.price !== undefined ? body.price : existing?.price,
+    currency: body.currency !== undefined ? body.currency : existing?.currency ?? "NGN",
+    totalSeats: body.totalSeats !== undefined ? body.totalSeats : existing?.totalSeats,
+    aircraftId: body.aircraftId !== undefined ? body.aircraftId : existing?.aircraftId ?? null,
+  };
+  if (
+    typeof merged.flightNumber !== "string" || !FLIGHT_NUMBER_RE.test(merged.flightNumber) ||
+    !isNonEmptyString(merged.airline) ||
+    !merged.origin || !merged.destination ||
+    typeof merged.price !== "number" || !(merged.price > 0) ||
+    !Number.isInteger(merged.totalSeats) || merged.totalSeats <= 0 ||
+    (merged.aircraftId !== null && typeof merged.aircraftId !== "string")
+  ) {
+    error(res, 400, "VALIDATION_ERROR", "flightNumber (e.g. SA100), airline, valid origin/destination IATA codes, a positive price and a positive integer totalSeats are required.");
+    return null;
+  }
+  if (merged.origin === merged.destination) {
+    error(res, 400, "INVALID_ROUTE", "A flight's origin and destination must be different airports.");
+    return null;
+  }
+  const departureAt = new Date(merged.departureAt);
+  const arrivalAt = new Date(merged.arrivalAt);
+  if (Number.isNaN(departureAt.getTime()) || Number.isNaN(arrivalAt.getTime()) || arrivalAt.getTime() <= departureAt.getTime()) {
+    error(res, 400, "VALIDATION_ERROR", "departureAt and arrivalAt must be valid dates with arrival after departure.");
+    return null;
+  }
+  const [originAirport, destinationAirport] = await Promise.all([
+    prisma.airport.findUnique({ where: { code: merged.origin } }),
+    prisma.airport.findUnique({ where: { code: merged.destination } }),
+  ]);
+  if (!originAirport || !destinationAirport) {
+    error(res, 400, "VALIDATION_ERROR", "Both origin and destination must be airports that exist in the directory.");
+    return null;
+  }
+  // Duplicate rule: one flight number per calendar day (UTC, matching
+  // the search day semantics used elsewhere in this API).
+  const dayStart = new Date(departureAt);
+  dayStart.setUTCHours(0, 0, 0, 0);
+  const dayEnd = new Date(dayStart);
+  dayEnd.setUTCDate(dayEnd.getUTCDate() + 1);
+  const duplicate = await prisma.flight.findFirst({
+    where: {
+      flightNumber: merged.flightNumber,
+      departureAt: { gte: dayStart, lt: dayEnd },
+      ...(existing ? { id: { not: existing.id } } : {}),
+    },
+  });
+  if (duplicate) {
+    error(res, 409, "DUPLICATE_FLIGHT", `Flight ${merged.flightNumber} already exists on that date.`);
+    return null;
+  }
+  // Aircraft assignment: the aircraft must exist, be assignable, have
+  // enough seats, and not already fly an overlapping flight.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let aircraft: any = null;
+  if (merged.aircraftId) {
+    aircraft = await prisma.aircraft.findUnique({ where: { id: merged.aircraftId } });
+    if (!aircraft) {
+      error(res, 404, "AIRCRAFT_NOT_FOUND", "No aircraft exists with that id.");
+      return null;
+    }
+    if (AIRCRAFT_UNASSIGNABLE.includes(aircraft.status)) {
+      error(res, 409, "AIRCRAFT_UNAVAILABLE", `Aircraft ${aircraft.registration} is ${aircraft.status.toLowerCase().replace(/_/g, " ")} and cannot be assigned to a flight.`);
+      return null;
+    }
+    if (merged.totalSeats > aircraft.totalSeats) {
+      error(res, 409, "AIRCRAFT_CAPACITY_CONFLICT", `Flight seats (${merged.totalSeats}) exceed aircraft ${aircraft.registration}'s capacity (${aircraft.totalSeats}).`);
+      return null;
+    }
+    const overlap = await prisma.flight.findFirst({
+      where: {
+        aircraftId: aircraft.id,
+        status: { not: "CANCELLED" },
+        departureAt: { lt: arrivalAt },
+        arrivalAt: { gt: departureAt },
+        ...(existing ? { id: { not: existing.id } } : {}),
+      },
+    });
+    if (overlap) {
+      error(res, 409, "AIRCRAFT_CONFLICT", `Aircraft ${aircraft.registration} is already assigned to flight ${overlap.flightNumber} in that time window.`);
+      return null;
+    }
+  }
+  const route = await prisma.route.findUnique({
+    where: { originCode_destinationCode: { originCode: merged.origin, destinationCode: merged.destination } },
+  });
+  return { ...merged, origin: merged.origin as string, destination: merged.destination as string, departureAt, arrivalAt, aircraft, route };
+}
+
+app.post("/api/admin/flights", requireAdminOrPermission("flights:write"), async (req: Request, res: Response) => {
+  const v = await validateFlightInput(req, res, null);
+  if (!v) return;
+  if (req.body?.status !== undefined && !isFlightStatus(req.body.status)) {
+    return error(res, 400, "VALIDATION_ERROR", `status must be one of: ${FLIGHT_STATUSES.join(", ")}.`);
+  }
+  const flight = await prisma.flight.create({
+    data: {
+      flightNumber: v.flightNumber as string,
+      airline: v.airline as string,
+      origin: v.origin,
+      destination: v.destination,
+      departureAt: v.departureAt,
+      arrivalAt: v.arrivalAt,
+      price: v.price as number,
+      currency: (v.currency as string) || "NGN",
+      totalSeats: v.totalSeats as number,
+      availableSeats: v.totalSeats as number,
+      status: req.body?.status ?? "SCHEDULED",
+      aircraftId: v.aircraft?.id ?? null,
+      routeId: v.route?.id ?? null,
+    },
+    include: flightInclude,
+  });
+  await auditOps(req, "flights.create", "Flight", flight.id, { flightNumber: flight.flightNumber, origin: flight.origin, destination: flight.destination });
+  return res.status(201).json(flightJson(flight));
+});
+
+app.patch("/api/admin/flights/:id", requireAdminOrPermission("flights:write"), async (req: Request, res: Response) => {
+  const existing = await prisma.flight.findUnique({ where: { id: req.params.id } });
+  if (!existing) return error(res, 404, "FLIGHT_NOT_FOUND", "No flight exists with that id.");
+  if (req.body?.status !== undefined) {
+    return error(res, 400, "VALIDATION_ERROR", "Use POST /api/admin/flights/:id/status to change a flight's status — transitions are validated there.");
+  }
+  const v = await validateFlightInput(req, res, existing);
+  if (!v) return;
+  // Seat inventory: sold seats stay sold. Shrinking capacity below the
+  // number already sold is rejected; availableSeats is recomputed.
+  const sold = existing.totalSeats - existing.availableSeats;
+  if ((v.totalSeats as number) < sold) {
+    return error(res, 409, "SEATS_SOLD_CONFLICT", `This flight already has ${sold} seats sold and cannot shrink below that.`);
+  }
+  const flight = await prisma.flight.update({
+    where: { id: existing.id },
+    data: {
+      flightNumber: v.flightNumber as string,
+      airline: v.airline as string,
+      origin: v.origin,
+      destination: v.destination,
+      departureAt: v.departureAt,
+      arrivalAt: v.arrivalAt,
+      price: v.price as number,
+      currency: (v.currency as string) || existing.currency,
+      totalSeats: v.totalSeats as number,
+      availableSeats: (v.totalSeats as number) - sold,
+      aircraftId: v.aircraft?.id ?? null,
+      routeId: v.route?.id ?? null,
+    },
+    include: flightInclude,
+  });
+  await auditOps(req, "flights.update", "Flight", flight.id, { flightNumber: flight.flightNumber });
+  return res.json(flightJson(flight));
+});
+
+app.post("/api/admin/flights/:id/status", requireAdminOrPermission("flights:status"), async (req: Request, res: Response) => {
+  const existing = await prisma.flight.findUnique({ where: { id: req.params.id } });
+  if (!existing) return error(res, 404, "FLIGHT_NOT_FOUND", "No flight exists with that id.");
+  const to = req.body?.status;
+  if (!isFlightStatus(to)) {
+    return error(res, 400, "VALIDATION_ERROR", `status must be one of: ${FLIGHT_STATUSES.join(", ")}.`);
+  }
+  if (to === existing.status) {
+    const flight = await prisma.flight.findUnique({ where: { id: existing.id }, include: flightInclude });
+    return res.json(flightJson(flight!)); // idempotent no-op
+  }
+  if (!canTransitionFlight(existing.status, to)) {
+    return error(res, 409, "INVALID_STATUS_TRANSITION", `A ${existing.status} flight cannot move to ${to}.`);
+  }
+  const flight = await prisma.flight.update({
+    where: { id: existing.id },
+    data: { status: to },
+    include: flightInclude,
+  });
+  await auditOps(req, "flights.status", "Flight", flight.id, { flightNumber: flight.flightNumber, from: existing.status, to });
+  return res.json(flightJson(flight));
+});
+
+// --- Crew assignments (Module I) -------------------------------------------
+
+const crewInclude = { employee: { include: { user: true } } };
+
+app.get("/api/admin/flights/:id/crew", requireAdminOrPermission("crew:assign"), async (req: Request, res: Response) => {
+  const flight = await prisma.flight.findUnique({ where: { id: req.params.id } });
+  if (!flight) return error(res, 404, "FLIGHT_NOT_FOUND", "No flight exists with that id.");
+  const assignments = await prisma.crewAssignment.findMany({
+    where: { flightId: flight.id },
+    orderBy: { createdAt: "asc" },
+    include: crewInclude,
+  });
+  return res.json({ crew: assignments.map(crewAssignmentJson) });
+});
+
+app.post("/api/admin/flights/:id/crew", requireAdminOrPermission("crew:assign"), async (req: Request, res: Response) => {
+  const flight = await prisma.flight.findUnique({ where: { id: req.params.id } });
+  if (!flight) return error(res, 404, "FLIGHT_NOT_FOUND", "No flight exists with that id.");
+  const { employeeId, roleOnFlight } = req.body ?? {};
+  if (typeof employeeId !== "string" || !isCrewRole(roleOnFlight)) {
+    return error(res, 400, "VALIDATION_ERROR", "employeeId and a valid roleOnFlight (CAPTAIN, FIRST_OFFICER, LEAD_CABIN_CREW or CABIN_CREW) are required.");
+  }
+  const employee = await prisma.employee.findUnique({ where: { id: employeeId }, include: { user: true } });
+  if (!employee) return error(res, 404, "EMPLOYEE_NOT_FOUND", "No employee exists with that id.");
+  if (employee.status !== "ACTIVE") {
+    return error(res, 409, "EMPLOYEE_NOT_ACTIVE", `Employee ${employee.employeeId} is ${employee.status} and cannot be assigned to a flight.`);
+  }
+  // Qualification check (spec Module I): category AND account role must
+  // match the role on the flight.
+  const qual = CREW_QUALIFICATIONS[roleOnFlight];
+  if (employee.category !== qual.category || employee.user.role !== qual.userRole) {
+    return error(res, 409, "NOT_QUALIFIED", `Employee ${employee.employeeId} (${employee.category} / ${employee.user.role}) is not qualified as ${roleOnFlight}.`);
+  }
+  const duplicate = await prisma.crewAssignment.findUnique({
+    where: { flightId_employeeId: { flightId: flight.id, employeeId: employee.id } },
+  });
+  if (duplicate) return error(res, 409, "ALREADY_ASSIGNED", "This employee is already assigned to this flight.");
+  // One captain per flight.
+  if (roleOnFlight === "CAPTAIN") {
+    const captain = await prisma.crewAssignment.findFirst({ where: { flightId: flight.id, roleOnFlight: "CAPTAIN" } });
+    if (captain) return error(res, 409, "ROLE_FILLED", "This flight already has a captain assigned.");
+  }
+  // Duty-time guardrails (operational support, not regulatory
+  // compliance — spec §13): no overlapping assignments, and total block
+  // time inside the 24h window around this flight stays within the
+  // internal policy limit.
+  const others = await prisma.crewAssignment.findMany({
+    where: { employeeId: employee.id, flightId: { not: flight.id } },
+    include: { flight: true },
+  });
+  const overlaps = others.filter(
+    (a) => a.flight.status !== "CANCELLED" && a.flight.departureAt.getTime() < flight.arrivalAt.getTime() && a.flight.arrivalAt.getTime() > flight.departureAt.getTime(),
+  );
+  if (overlaps.length > 0) {
+    return error(res, 409, "CREW_CONFLICT", `Employee ${employee.employeeId} is already assigned to flight ${overlaps[0].flight.flightNumber} in that time window.`);
+  }
+  const windowStart = flight.departureAt.getTime() - 24 * 60 * 60000;
+  const windowEnd = flight.arrivalAt.getTime() + 24 * 60 * 60000;
+  const blockMinutes = (f: { departureAt: Date; arrivalAt: Date }) => (f.arrivalAt.getTime() - f.departureAt.getTime()) / 60000;
+  const inWindow = others.filter(
+    (a) => a.flight.status !== "CANCELLED" && a.flight.departureAt.getTime() < windowEnd && a.flight.arrivalAt.getTime() > windowStart,
+  );
+  const totalDuty = inWindow.reduce((s, a) => s + blockMinutes(a.flight), 0) + blockMinutes(flight);
+  if (totalDuty > MAX_DUTY_MINUTES_PER_24H) {
+    return error(res, 409, "DUTY_LIMIT_EXCEEDED", `This assignment would take employee ${employee.employeeId} over the internal ${MAX_DUTY_MINUTES_PER_24H / 60}h-per-24h duty guardrail (${Math.round(totalDuty / 60)}h). This is an internal operational policy limit, not a regulatory compliance determination.`);
+  }
+  const assignment = await prisma.crewAssignment.create({
+    data: { flightId: flight.id, employeeId: employee.id, roleOnFlight },
+    include: crewInclude,
+  });
+  await auditOps(req, "crew.assign", "CrewAssignment", assignment.id, { flightNumber: flight.flightNumber, employeeId: employee.employeeId, roleOnFlight });
+  return res.status(201).json({ assignment: crewAssignmentJson(assignment) });
+});
+
+app.delete("/api/admin/flights/:id/crew/:assignmentId", requireAdminOrPermission("crew:assign"), async (req: Request, res: Response) => {
+  const assignment = await prisma.crewAssignment.findUnique({ where: { id: req.params.assignmentId } });
+  if (!assignment || assignment.flightId !== req.params.id) {
+    return error(res, 404, "ASSIGNMENT_NOT_FOUND", "No crew assignment exists with that id on this flight.");
+  }
+  await prisma.crewAssignment.delete({ where: { id: assignment.id } });
+  await auditOps(req, "crew.unassign", "CrewAssignment", assignment.id, { flightId: req.params.id });
+  return res.json({ deleted: true, id: assignment.id });
 });
 
 app.get("/api/admin/bookings", requireAdminOrPermission("admin:dashboard"), async (req: Request, res: Response) => {

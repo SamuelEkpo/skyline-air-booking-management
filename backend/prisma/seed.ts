@@ -76,12 +76,101 @@ const LEGS: Leg[] = [
     { dep: [21, 50], durationMin: 345 } ] },
 ];
 
+// Phase 3 — the airport directory as data (Module H). Same 11 airports
+// the API previously served from a hard-coded constant.
+const AIRPORTS = [
+  { code: "LOS", city: "Lagos", name: "Murtala Muhammed Intl", country: "Nigeria" },
+  { code: "ABV", city: "Abuja", name: "Nnamdi Azikiwe Intl", country: "Nigeria" },
+  { code: "PHC", city: "Port Harcourt", name: "Port Harcourt Intl", country: "Nigeria" },
+  { code: "KAN", city: "Kano", name: "Mallam Aminu Kano Intl", country: "Nigeria" },
+  { code: "ENU", city: "Enugu", name: "Akanu Ibiam Intl", country: "Nigeria" },
+  { code: "ACC", city: "Accra", name: "Kotoka Intl", country: "Ghana" },
+  { code: "LHR", city: "London", name: "Heathrow", country: "United Kingdom" },
+  { code: "DXB", city: "Dubai", name: "Dubai Intl", country: "UAE" },
+  { code: "JFK", city: "New York", name: "John F. Kennedy Intl", country: "United States" },
+  { code: "ATL", city: "Atlanta", name: "Hartsfield–Jackson Intl", country: "United States" },
+  { code: "JNB", city: "Johannesburg", name: "O.R. Tambo Intl", country: "South Africa" },
+];
+
+// Approximate great-circle distances (km) for the seeded routes —
+// sample network data, like the flights themselves.
+const ROUTE_DISTANCE_KM: Record<string, number> = {
+  "LOS-ABV": 450, "ABV-LOS": 450, "LOS-PHC": 435, "PHC-LOS": 435,
+  "LOS-KAN": 830, "KAN-LOS": 830, "ABV-KAN": 345, "LOS-ENU": 390,
+  "ENU-LOS": 390, "LOS-ACC": 400, "ACC-LOS": 400, "LOS-LHR": 5005,
+  "LHR-LOS": 5005, "ABV-LHR": 4810, "LOS-DXB": 6050, "LOS-JFK": 8440,
+  "LOS-ATL": 9070, "LOS-JNB": 4490,
+};
+
 async function main() {
   await prisma.booking.deleteMany();
   await prisma.payment.deleteMany();
+  await prisma.crewAssignment.deleteMany();
   await prisma.flight.deleteMany();
+  await prisma.aircraftMaintenanceRecord.deleteMany();
+  await prisma.aircraft.deleteMany();
+  await prisma.route.deleteMany();
+  await prisma.airport.deleteMany();
   await prisma.employee.deleteMany();
   await prisma.user.deleteMany();
+
+  // Airports + routes (Phase 3, Module H).
+  for (const a of AIRPORTS) {
+    await prisma.airport.create({ data: a });
+  }
+  const routeIdByPair = new Map<string, string>();
+  for (const leg of LEGS) {
+    const key = `${leg.origin}-${leg.destination}`;
+    const origin = AIRPORTS.find((a) => a.code === leg.origin)!;
+    const destination = AIRPORTS.find((a) => a.code === leg.destination)!;
+    const route = await prisma.route.create({
+      data: {
+        originCode: leg.origin,
+        destinationCode: leg.destination,
+        distanceKm: ROUTE_DISTANCE_KM[key] ?? null,
+        estimatedDurationMinutes: leg.times[0].durationMin,
+        isInternational: origin.country !== destination.country,
+      },
+    });
+    routeIdByPair.set(key, route.id);
+  }
+
+  // Fleet (Phase 3, Module G): airframes are created on demand per
+  // aircraft type and assigned greedily to flights whose times do not
+  // overlap the airframe's previous assignment, mirroring the conflict
+  // rule the API enforces. Sample registrations are invented.
+  const fleetByModel = new Map<string, { id: string; busyUntil: number }[]>();
+  let regSeq = 0;
+  async function assignAircraft(modelName: string, seats: number, dep: Date, arr: Date): Promise<string | null> {
+    const pool = fleetByModel.get(modelName) ?? [];
+    const free = pool.find((a) => a.busyUntil <= dep.getTime());
+    if (free) {
+      free.busyUntil = arr.getTime();
+      return free.id;
+    }
+    if (pool.length >= 6) return null;
+    regSeq += 1;
+    const [manufacturer, ...rest] = modelName.split(" ");
+    const category = ["A330-300", "787-9"].includes(rest.join(" "))
+      ? "WIDE_BODY"
+      : modelName.startsWith("Embraer")
+        ? "REGIONAL"
+        : "NARROW_BODY";
+    const aircraft = await prisma.aircraft.create({
+      data: {
+        registration: `5N-SK${String(regSeq).padStart(2, "0")}`,
+        manufacturer,
+        model: rest.join(" "),
+        category,
+        totalSeats: seats,
+        cabinConfig: null,
+        status: "IN_SERVICE",
+      },
+    });
+    pool.push({ id: aircraft.id, busyUntil: arr.getTime() });
+    fleetByModel.set(modelName, pool);
+    return aircraft.id;
+  }
 
   let flightNo = 100;
   let created = 0;
@@ -95,6 +184,7 @@ async function main() {
         const dep = at(day, t.dep[0], t.dep[1]);
         const arr = new Date(dep.getTime() + t.durationMin * 60000);
         const price = leg.basePrice + (i % 3) * 4000 + (day % 4) * 1500;
+        const aircraftId = await assignAircraft(leg.aircraft, leg.seats, dep, arr);
         const f = await prisma.flight.create({
           data: {
             flightNumber: `SA${flightNo}`,
@@ -105,12 +195,11 @@ async function main() {
             arrivalAt: arr,
             price,
             currency: leg.currency ?? "NGN",
-            // No aircraft column in this build's schema: the API derives
-            // the aircraft type from the route (see aircraftFor in app.ts),
-            // using the same assignments as `aircraft` on each leg above.
             totalSeats: leg.seats,
             availableSeats: leg.seats,
             status: "SCHEDULED",
+            aircraftId,
+            routeId: routeIdByPair.get(`${leg.origin}-${leg.destination}`) ?? null,
           },
         });
         flightNo += 2;
@@ -203,7 +292,24 @@ async function main() {
     }
   }
 
-  console.log(`Seeded ${created} sample flights, ${users.length} sample passengers and ${samples.length} sample bookings.`);
+  // One sample maintenance record (Module G) so the fleet view has a
+  // real next-due item: a scheduled inspection 30 days out on the first
+  // airframe. Clearly sample data, like everything else in this seed.
+  const firstAircraft = await prisma.aircraft.findFirst({ orderBy: { registration: "asc" } });
+  if (firstAircraft) {
+    await prisma.aircraftMaintenanceRecord.create({
+      data: {
+        aircraftId: firstAircraft.id,
+        title: "Scheduled C-check inspection (sample record)",
+        kind: "INSPECTION",
+        dueAt: at(30, 9, 0),
+        notes: "Sample maintenance record created by the seed.",
+      },
+    });
+  }
+
+  const aircraftCount = await prisma.aircraft.count();
+  console.log(`Seeded ${created} sample flights, ${AIRPORTS.length} airports, ${routeIdByPair.size} routes, ${aircraftCount} aircraft, ${users.length} sample passengers and ${samples.length} sample bookings.`);
 }
 
 main()

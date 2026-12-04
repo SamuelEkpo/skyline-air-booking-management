@@ -4,7 +4,84 @@
 
 export const API = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000";
 
-export type Airport = { code: string; city: string; name: string; country: string };
+export type Airport = { id?: string; code: string; city: string; name: string; country: string };
+
+// Phase 3 (airline operations) — routes, fleet and crew (Modules B/G/H).
+export type Route = {
+  id: string;
+  origin: string;
+  destination: string;
+  distanceKm: number | null;
+  estimatedDurationMinutes: number;
+  departureTerminal: string | null;
+  arrivalTerminal: string | null;
+  isInternational: boolean;
+  type: string;
+};
+
+export type MaintenanceRecord = {
+  id: string;
+  aircraftId: string;
+  title: string;
+  kind: string;
+  dueAt: string;
+  completedAt: string | null;
+  notes: string | null;
+  status: string; // derived server-side: SCHEDULED | OVERDUE | COMPLETED
+};
+
+export type Aircraft = {
+  id: string;
+  registration: string;
+  model: string;
+  manufacturer: string;
+  category: string;
+  totalSeats: number;
+  cabinConfig: string | null;
+  status: string;
+  nextMaintenance: MaintenanceRecord | null;
+  maintenanceOverdue: boolean;
+};
+
+export type CrewAssignment = {
+  id: string;
+  flightId: string;
+  roleOnFlight: string;
+  employee: {
+    id: string;
+    employeeId: string;
+    category: string;
+    status: string;
+    name: string | null;
+    role: string | null;
+  } | null;
+  createdAt: string;
+};
+
+// The spec's eight flight statuses and their valid transitions — mirrors
+// backend/src/operations.ts so the UI only offers legal moves; the API
+// re-validates every transition server-side.
+export const FLIGHT_STATUSES = [
+  "SCHEDULED", "BOARDING", "DEPARTED", "IN_TRANSIT",
+  "LANDED", "COMPLETED", "DELAYED", "CANCELLED",
+] as const;
+
+export const FLIGHT_STATUS_TRANSITIONS: Record<string, string[]> = {
+  SCHEDULED: ["BOARDING", "DEPARTED", "DELAYED", "CANCELLED"],
+  DELAYED: ["SCHEDULED", "BOARDING", "DEPARTED", "CANCELLED"],
+  BOARDING: ["DEPARTED", "DELAYED", "CANCELLED"],
+  DEPARTED: ["IN_TRANSIT"],
+  IN_TRANSIT: ["LANDED"],
+  LANDED: ["COMPLETED"],
+  COMPLETED: [],
+  CANCELLED: [],
+};
+
+export const AIRCRAFT_STATUSES = [
+  "AVAILABLE", "ASSIGNED", "IN_SERVICE", "UNDER_MAINTENANCE", "GROUNDED", "RETIRED",
+] as const;
+
+export const CREW_ROLES = ["CAPTAIN", "FIRST_OFFICER", "LEAD_CABIN_CREW", "CABIN_CREW"] as const;
 
 export type Flight = {
   id: string;
@@ -18,6 +95,9 @@ export type Flight = {
   price: string;
   currency: string;
   aircraft: string | null;
+  aircraftId?: string | null;
+  aircraftRegistration?: string | null;
+  routeId?: string | null;
   totalSeats: number;
   availableSeats: number;
   status: string;
@@ -103,6 +183,9 @@ export type AdminStats = {
     seatsSold: number;
     bookedRevenue: string;
     currency: string;
+    aircraft?: number;
+    aircraftAvailable?: number;
+    aircraftUnderMaintenance?: number;
   };
   occupancy: { capacity: number; available: number; soldPercent: number };
   bookingsByStatus: Record<string, number>;

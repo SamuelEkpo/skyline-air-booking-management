@@ -5,6 +5,7 @@ import {
   AdminFlight,
   AdminPassenger,
   AdminStats,
+  Airport,
   AuditLog,
   Booking,
   EMPLOYEE_CATEGORIES,
@@ -12,12 +13,14 @@ import {
   Employee,
   STAFF_ROLES,
   api,
+  fetchAirports,
   formatDate,
   formatMoney,
   formatTime,
   getAdminKey,
   setAdminKey,
 } from "../../lib/api";
+import OpsSections from "./ops";
 
 function statusBadge(status: string) {
   const cls =
@@ -68,6 +71,7 @@ export default function AdminPage() {
   const [empBusy, setEmpBusy] = useState(false);
   const [empNotice, setEmpNotice] = useState<string | null>(null);
   const [empError, setEmpError] = useState<string | null>(null);
+  const [airports, setAirports] = useState<Airport[]>([]);
   const [passengers, setPassengers] = useState<AdminPassenger[]>([]);
   const [selectedPassenger, setSelectedPassenger] = useState<AdminPassenger | null>(null);
   const [passengerBookings, setPassengerBookings] = useState<Booking[] | null>(null);
@@ -98,6 +102,9 @@ export default function AdminPage() {
       setFlights(f.flights);
       setBookings(b.bookings);
       setLocked(false);
+      // Phase 3: the airport directory (now served from the database)
+      // feeds the operations sections' airport selectors.
+      setAirports(await fetchAirports());
       // Phase 2: the audit view rides along, but it is gated by its own
       // permission (admin:audit) — if this credential may not read it,
       // the section simply stays hidden instead of failing the dashboard.
@@ -337,6 +344,11 @@ export default function AdminPage() {
                 value: `${stats.occupancy.soldPercent}%`,
                 sub: `${stats.occupancy.capacity.toLocaleString()} seats of capacity`,
               },
+              {
+                label: "Fleet",
+                value: String(stats.totals.aircraft ?? 0),
+                sub: `${stats.totals.aircraftAvailable ?? 0} available · ${stats.totals.aircraftUnderMaintenance ?? 0} in maintenance`,
+              },
             ].map((c, i) => (
               <div className="stat-card" key={c.label} style={{ animationDelay: `${i * 80}ms` }}>
                 <div className="stat-label">{c.label}</div>
@@ -438,6 +450,10 @@ export default function AdminPage() {
             </p>
           )}
         </section>
+      )}
+
+      {stats && (
+        <OpsSections flights={flights} airports={airports} onChanged={() => void load()} />
       )}
 
       {bookings.length > 0 && (

@@ -54,11 +54,125 @@ model Employee {
 
   user User @relation(fields: [userId], references: [id])
 
+  crewAssignments CrewAssignment[]
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([department])
   @@index([status])
+}
+
+// Phase 3 (airline operations) — airports as data (spec Module H).
+// Promotes the former hard-coded AIRPORTS constant in src/app.ts into a
+// table; `code` is the IATA code and the natural key other models
+// reference. GET /api/airports is served from this table.
+model Airport {
+  id      String @id @default(uuid())
+  code    String @unique // IATA code, validated ^[A-Z]{3}$ in src/operations.ts
+  city    String
+  name    String
+  country String
+
+  routesFrom Route[] @relation("RouteOrigin")
+  routesTo   Route[] @relation("RouteDestination")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// Phase 3 — routes as data (spec Module H). A route is the managed
+// catalogue entry for an airport pair: distance, estimated duration,
+// terminals, and the domestic/international flag (derived from the two
+// airports' countries at write time and stored, so reports can filter
+// on it). Flights keep their origin/destination codes and link here
+// via Flight.routeId when a catalogue entry exists for the pair.
+model Route {
+  id                       String  @id @default(uuid())
+  originCode               String
+  destinationCode          String
+  distanceKm               Float?
+  estimatedDurationMinutes Int
+  departureTerminal        String?
+  arrivalTerminal          String?
+  isInternational          Boolean @default(false)
+
+  origin      Airport @relation("RouteOrigin", fields: [originCode], references: [code])
+  destination Airport @relation("RouteDestination", fields: [destinationCode], references: [code])
+
+  flights Flight[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([originCode, destinationCode])
+  @@index([originCode])
+  @@index([destinationCode])
+}
+
+// Phase 3 — aircraft registry (spec Module G). Operational record-
+// keeping only: this registry does NOT replace certified maintenance
+// systems (spec §13). Status vocabulary is the spec's six values.
+model Aircraft {
+  id           String @id @default(uuid())
+  registration String @unique
+  model        String
+  manufacturer String
+  category     String // e.g. NARROW_BODY | WIDE_BODY | REGIONAL
+  totalSeats   Int
+  cabinConfig  String? // free-text layout summary, e.g. "C16 Y150"
+  status       String @default("AVAILABLE") // AVAILABLE | ASSIGNED | IN_SERVICE | UNDER_MAINTENANCE | GROUNDED | RETIRED
+
+  flights     Flight[]
+  maintenance AircraftMaintenanceRecord[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status])
+}
+
+// Phase 3 — maintenance records for an aircraft (spec Module G):
+// scheduled work, inspections and history. A record is "due" when it
+// has no completion timestamp; overdue is derived (dueAt in the past),
+// never stored, so it cannot drift.
+model AircraftMaintenanceRecord {
+  id         String    @id @default(uuid())
+  aircraftId String
+  title      String
+  kind       String // e.g. SCHEDULED | INSPECTION | REPAIR
+  dueAt      DateTime
+  completedAt DateTime?
+  notes      String?
+
+  aircraft Aircraft @relation(fields: [aircraftId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([aircraftId])
+  @@index([dueAt])
+}
+
+// Phase 3 — crew assignment (spec Module I / roadmap §3): an Employee
+// assigned to a Flight in a role on that flight. Qualification and
+// duty-time guardrails are enforced at assignment time in src/app.ts
+// (operational support only — NOT regulatory compliance proof, §13).
+model CrewAssignment {
+  id         String @id @default(uuid())
+  flightId   String
+  employeeId String
+  roleOnFlight String // CAPTAIN | FIRST_OFFICER | CABIN_CREW | LEAD_CABIN_CREW
+
+  flight   Flight   @relation(fields: [flightId], references: [id])
+  employee Employee @relation(fields: [employeeId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([flightId, employeeId])
+  @@index([flightId])
+  @@index([employeeId])
 }
 
 model Flight {
@@ -73,9 +187,21 @@ model Flight {
   currency       String
   totalSeats     Int
   availableSeats Int
-  status         String   @default("SCHEDULED") // design enum FlightStatus
+  status         String   @default("SCHEDULED") // spec's eight statuses (src/operations.ts FLIGHT_STATUSES)
+  // Phase 3: optional links to the fleet registry and route catalogue.
+  // Both nullable so seeded/legacy flights and the booking flow keep
+  // working unchanged; the API's aircraft display falls back to the
+  // route-derived type string when no aircraft is assigned.
+  aircraftId     String?
+  routeId        String?
+
+  aircraft Aircraft? @relation(fields: [aircraftId], references: [id])
+  route    Route?    @relation(fields: [routeId], references: [id])
 
   bookings Booking[]
+  crewAssignments CrewAssignment[]
+
+  @@index([aircraftId])
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt

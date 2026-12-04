@@ -31,7 +31,7 @@ const bearer: Record<string, unknown>[] = [{ bearerAuth: [] }];
 const adminAccess: Record<string, unknown>[] = [{ adminKey: [] }, { bearerAuth: [] }];
 
 interface RouteDoc {
-  method: "get" | "post" | "patch";
+  method: "get" | "post" | "patch" | "delete";
   path: string;
   tag: string;
   summary: string;
@@ -270,6 +270,147 @@ export const ROUTES: RouteDoc[] = [
     responses: { "200": json(ref("Employee")), "401": errorResponse("Admin key or authorized staff sign-in required"), "403": errorResponse("Permission denied"), "404": errorResponse("Employee not found") },
   },
   {
+    method: "get", path: "/api/admin/airports", tag: "Operations", summary: "List airports from the Airport table (permission airports:write; admin key also accepted)",
+    security: adminAccess,
+    responses: { "200": json({ type: "object", properties: { airports: { type: "array", items: ref("Airport") } } }), "401": errorResponse("Admin key or authorized staff sign-in required"), "403": errorResponse("Permission denied") },
+  },
+  {
+    method: "post", path: "/api/admin/airports", tag: "Operations",
+    summary: "Create an airport (permission airports:write). Code must be a valid 3-letter IATA code and unique; codes are immutable afterwards.",
+    security: adminAccess,
+    requestBody: body(ref("AirportCreate")),
+    responses: { "201": json({ type: "object", properties: { airport: ref("Airport") } }, "Created"), "400": errorResponse("Validation error"), "401": errorResponse("Admin key or authorized staff sign-in required"), "403": errorResponse("Permission denied"), "409": errorResponse("Airport code already exists") },
+  },
+  {
+    method: "patch", path: "/api/admin/airports/{id}", tag: "Operations", summary: "Update an airport's city/name/country (permission airports:write; the code cannot change)",
+    security: adminAccess,
+    parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+    requestBody: body({ type: "object", properties: { city: { type: "string" }, name: { type: "string" }, country: { type: "string" } } }),
+    responses: { "200": json({ type: "object", properties: { airport: ref("Airport") } }), "400": errorResponse("Validation error"), "401": errorResponse("Admin key or authorized staff sign-in required"), "403": errorResponse("Permission denied"), "404": errorResponse("Airport not found") },
+  },
+  {
+    method: "delete", path: "/api/admin/airports/{id}", tag: "Operations", summary: "Delete an airport (permission airports:write); refused while routes or flights reference it",
+    security: adminAccess,
+    parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+    responses: { "200": json({ type: "object", properties: { deleted: { type: "boolean" }, code: { type: "string" } } }), "401": errorResponse("Admin key or authorized staff sign-in required"), "403": errorResponse("Permission denied"), "404": errorResponse("Airport not found"), "409": errorResponse("Airport in use") },
+  },
+  {
+    method: "get", path: "/api/admin/routes", tag: "Operations", summary: "List routes from the route catalogue (permission routes:write; admin key also accepted)",
+    security: adminAccess,
+    responses: { "200": json({ type: "object", properties: { routes: { type: "array", items: ref("Route") } } }), "401": errorResponse("Admin key or authorized staff sign-in required"), "403": errorResponse("Permission denied") },
+  },
+  {
+    method: "post", path: "/api/admin/routes", tag: "Operations",
+    summary: "Create a route (permission routes:write). Both airports must exist, origin ≠ destination, the pair must be unique, and the domestic/international flag is derived from the airports' countries.",
+    security: adminAccess,
+    requestBody: body(ref("RouteCreate")),
+    responses: { "201": json({ type: "object", properties: { route: ref("Route") } }, "Created"), "400": errorResponse("Validation error or invalid route"), "401": errorResponse("Admin key or authorized staff sign-in required"), "403": errorResponse("Permission denied"), "409": errorResponse("Route already exists") },
+  },
+  {
+    method: "patch", path: "/api/admin/routes/{id}", tag: "Operations", summary: "Update a route (permission routes:write); pair changes are re-validated and the international flag recomputed",
+    security: adminAccess,
+    parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+    requestBody: body(ref("RouteCreate")),
+    responses: { "200": json({ type: "object", properties: { route: ref("Route") } }), "400": errorResponse("Validation error or invalid route"), "401": errorResponse("Admin key or authorized staff sign-in required"), "403": errorResponse("Permission denied"), "404": errorResponse("Route not found"), "409": errorResponse("Route already exists") },
+  },
+  {
+    method: "delete", path: "/api/admin/routes/{id}", tag: "Operations", summary: "Delete a route catalogue entry (permission routes:write); flights keep their airport codes and are unlinked, never deleted",
+    security: adminAccess,
+    parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+    responses: { "200": json({ type: "object", properties: { deleted: { type: "boolean" }, id: { type: "string" } } }), "401": errorResponse("Admin key or authorized staff sign-in required"), "403": errorResponse("Permission denied"), "404": errorResponse("Route not found") },
+  },
+  {
+    method: "get", path: "/api/admin/aircraft", tag: "Fleet", summary: "List the aircraft registry with each aircraft's next open maintenance item (permission fleet:read)",
+    security: adminAccess,
+    responses: { "200": json({ type: "object", properties: { aircraft: { type: "array", items: ref("Aircraft") } } }), "401": errorResponse("Admin key or authorized staff sign-in required"), "403": errorResponse("Permission denied") },
+  },
+  {
+    method: "post", path: "/api/admin/aircraft", tag: "Fleet", summary: "Register an aircraft (permission fleet:write); registration must be unique",
+    security: adminAccess,
+    requestBody: body(ref("AircraftCreate")),
+    responses: { "201": json({ type: "object", properties: { aircraft: ref("Aircraft") } }, "Created"), "400": errorResponse("Validation error"), "401": errorResponse("Admin key or authorized staff sign-in required"), "403": errorResponse("Permission denied"), "409": errorResponse("Registration already exists") },
+  },
+  {
+    method: "get", path: "/api/admin/aircraft/{id}", tag: "Fleet", summary: "One aircraft with its maintenance history (permission fleet:read)",
+    security: adminAccess,
+    parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+    responses: { "200": json({ type: "object", properties: { aircraft: ref("Aircraft"), maintenance: { type: "array", items: ref("MaintenanceRecord") } } }), "401": errorResponse("Admin key or authorized staff sign-in required"), "403": errorResponse("Permission denied"), "404": errorResponse("Aircraft not found") },
+  },
+  {
+    method: "patch", path: "/api/admin/aircraft/{id}", tag: "Fleet",
+    summary: "Update an aircraft (permission fleet:write); registration is immutable and capacity cannot shrink below the largest assigned flight",
+    security: adminAccess,
+    parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+    requestBody: body(ref("AircraftCreate")),
+    responses: { "200": json({ type: "object", properties: { aircraft: ref("Aircraft") } }), "400": errorResponse("Validation error"), "401": errorResponse("Admin key or authorized staff sign-in required"), "403": errorResponse("Permission denied"), "404": errorResponse("Aircraft not found"), "409": errorResponse("Capacity conflict") },
+  },
+  {
+    method: "get", path: "/api/admin/aircraft/{id}/maintenance", tag: "Fleet", summary: "Maintenance records for one aircraft, earliest due first (permission maintenance:read). Record status is derived: SCHEDULED / OVERDUE / COMPLETED.",
+    security: adminAccess,
+    parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+    responses: { "200": json({ type: "object", properties: { aircraft: ref("Aircraft"), maintenance: { type: "array", items: ref("MaintenanceRecord") } } }), "401": errorResponse("Admin key or authorized staff sign-in required"), "403": errorResponse("Permission denied"), "404": errorResponse("Aircraft not found") },
+  },
+  {
+    method: "post", path: "/api/admin/aircraft/{id}/maintenance", tag: "Fleet", summary: "Add a maintenance record (permission maintenance:write)",
+    security: adminAccess,
+    parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+    requestBody: body(ref("MaintenanceCreate")),
+    responses: { "201": json({ type: "object", properties: { maintenance: ref("MaintenanceRecord") } }, "Created"), "400": errorResponse("Validation error"), "401": errorResponse("Admin key or authorized staff sign-in required"), "403": errorResponse("Permission denied"), "404": errorResponse("Aircraft not found") },
+  },
+  {
+    method: "patch", path: "/api/admin/maintenance/{id}", tag: "Fleet", summary: "Update a maintenance record, including marking it completed (permission maintenance:write)",
+    security: adminAccess,
+    parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+    requestBody: body({ type: "object", properties: { title: { type: "string" }, kind: { type: "string", enum: ["SCHEDULED", "INSPECTION", "REPAIR"] }, dueAt: { type: "string", format: "date-time" }, notes: { type: "string", nullable: true }, completed: { type: "boolean" } } }),
+    responses: { "200": json({ type: "object", properties: { maintenance: ref("MaintenanceRecord") } }), "400": errorResponse("Validation error"), "401": errorResponse("Admin key or authorized staff sign-in required"), "403": errorResponse("Permission denied"), "404": errorResponse("Maintenance record not found") },
+  },
+  {
+    method: "post", path: "/api/admin/flights", tag: "Operations",
+    summary: "Create a flight (permission flights:write). Validates airports, times, positive price/seats, one flight number per day, and — when an aircraft is assigned — capacity, assignability and no overlapping assignment.",
+    security: adminAccess,
+    requestBody: body(ref("FlightCreate")),
+    responses: { "201": json(ref("Flight"), "Created"), "400": errorResponse("Validation error or invalid route"), "401": errorResponse("Admin key or authorized staff sign-in required"), "403": errorResponse("Permission denied"), "404": errorResponse("Aircraft not found"), "409": errorResponse("Duplicate flight, aircraft conflict, unavailable aircraft, or capacity conflict") },
+  },
+  {
+    method: "patch", path: "/api/admin/flights/{id}", tag: "Operations",
+    summary: "Edit a flight (permission flights:write); the same validations as create apply, sold seats are preserved, and status changes must go through the status endpoint",
+    security: adminAccess,
+    parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+    requestBody: body(ref("FlightCreate")),
+    responses: { "200": json(ref("Flight")), "400": errorResponse("Validation error or invalid route"), "401": errorResponse("Admin key or authorized staff sign-in required"), "403": errorResponse("Permission denied"), "404": errorResponse("Flight or aircraft not found"), "409": errorResponse("Duplicate flight, aircraft conflict, or seats-sold conflict") },
+  },
+  {
+    method: "post", path: "/api/admin/flights/{id}/status", tag: "Operations",
+    summary: "Transition a flight's status (permission flights:status). Statuses are the spec's eight schedule statuses — operational records entered by staff, not live tracking. Invalid transitions are rejected.",
+    security: adminAccess,
+    parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+    requestBody: body({ type: "object", required: ["status"], properties: { status: { type: "string", enum: ["SCHEDULED", "BOARDING", "DEPARTED", "IN_TRANSIT", "LANDED", "COMPLETED", "DELAYED", "CANCELLED"] } } }),
+    responses: { "200": json(ref("Flight")), "400": errorResponse("Validation error"), "401": errorResponse("Admin key or authorized staff sign-in required"), "403": errorResponse("Permission denied"), "404": errorResponse("Flight not found"), "409": errorResponse("Invalid status transition") },
+  },
+  {
+    method: "get", path: "/api/admin/flights/{id}/crew", tag: "Operations", summary: "Crew assigned to a flight (permission crew:assign)",
+    security: adminAccess,
+    parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+    responses: { "200": json({ type: "object", properties: { crew: { type: "array", items: ref("CrewAssignment") } } }), "401": errorResponse("Admin key or authorized staff sign-in required"), "403": errorResponse("Permission denied"), "404": errorResponse("Flight not found") },
+  },
+  {
+    method: "post", path: "/api/admin/flights/{id}/crew", tag: "Operations",
+    summary: "Assign a crew member to a flight (permission crew:assign). Enforces ACTIVE status, qualification (category + account role), one captain per flight, no overlapping assignments, and the internal duty-time guardrail (operational policy, not regulatory compliance).",
+    security: adminAccess,
+    parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+    requestBody: body({ type: "object", required: ["employeeId", "roleOnFlight"], properties: { employeeId: { type: "string" }, roleOnFlight: { type: "string", enum: ["CAPTAIN", "FIRST_OFFICER", "LEAD_CABIN_CREW", "CABIN_CREW"] } } }),
+    responses: { "201": json({ type: "object", properties: { assignment: ref("CrewAssignment") } }, "Created"), "400": errorResponse("Validation error"), "401": errorResponse("Admin key or authorized staff sign-in required"), "403": errorResponse("Permission denied"), "404": errorResponse("Flight or employee not found"), "409": errorResponse("Not active, not qualified, already assigned, role filled, crew conflict, or duty limit exceeded") },
+  },
+  {
+    method: "delete", path: "/api/admin/flights/{id}/crew/{assignmentId}", tag: "Operations", summary: "Remove a crew assignment (permission crew:assign)",
+    security: adminAccess,
+    parameters: [
+      { name: "id", in: "path", required: true, schema: { type: "string" } },
+      { name: "assignmentId", in: "path", required: true, schema: { type: "string" } },
+    ],
+    responses: { "200": json({ type: "object", properties: { deleted: { type: "boolean" }, id: { type: "string" } } }), "401": errorResponse("Admin key or authorized staff sign-in required"), "403": errorResponse("Permission denied"), "404": errorResponse("Assignment not found") },
+  },
+  {
     method: "patch", path: "/api/admin/employees/{id}", tag: "Admin",
     summary: "Update a staff account: profile fields, status, role, contact details, or password reset. Permission employees:write. Super Administrator accounts may only be modified by a Super Administrator (or the admin key).",
     security: adminAccess,
@@ -312,8 +453,106 @@ const schemas = {
   Airport: {
     type: "object",
     properties: {
-      code: { type: "string" }, city: { type: "string" },
+      id: { type: "string" },
+      code: { type: "string", description: "IATA code, ^[A-Z]{3}$" }, city: { type: "string" },
       name: { type: "string" }, country: { type: "string" },
+    },
+  },
+  AirportCreate: {
+    type: "object",
+    required: ["code", "city", "name", "country"],
+    properties: {
+      code: { type: "string", description: "3-letter IATA code (stored uppercase, immutable)" },
+      city: { type: "string" }, name: { type: "string" }, country: { type: "string" },
+    },
+  },
+  Route: {
+    type: "object",
+    properties: {
+      id: { type: "string" }, origin: { type: "string" }, destination: { type: "string" },
+      distanceKm: { type: "number", nullable: true },
+      estimatedDurationMinutes: { type: "integer" },
+      departureTerminal: { type: "string", nullable: true }, arrivalTerminal: { type: "string", nullable: true },
+      isInternational: { type: "boolean" },
+      type: { type: "string", enum: ["DOMESTIC", "INTERNATIONAL"] },
+    },
+  },
+  RouteCreate: {
+    type: "object",
+    required: ["origin", "destination", "estimatedDurationMinutes"],
+    properties: {
+      origin: { type: "string" }, destination: { type: "string" },
+      distanceKm: { type: "number", nullable: true },
+      estimatedDurationMinutes: { type: "integer", minimum: 1 },
+      departureTerminal: { type: "string", nullable: true }, arrivalTerminal: { type: "string", nullable: true },
+    },
+  },
+  Aircraft: {
+    type: "object",
+    properties: {
+      id: { type: "string" }, registration: { type: "string" },
+      model: { type: "string" }, manufacturer: { type: "string" }, category: { type: "string" },
+      totalSeats: { type: "integer" }, cabinConfig: { type: "string", nullable: true },
+      status: { type: "string", enum: ["AVAILABLE", "ASSIGNED", "IN_SERVICE", "UNDER_MAINTENANCE", "GROUNDED", "RETIRED"] },
+      nextMaintenance: { nullable: true, allOf: [{ $ref: "#/components/schemas/MaintenanceRecord" }] },
+      maintenanceOverdue: { type: "boolean" },
+    },
+  },
+  AircraftCreate: {
+    type: "object",
+    required: ["registration", "model", "manufacturer", "category", "totalSeats"],
+    properties: {
+      registration: { type: "string" }, model: { type: "string" }, manufacturer: { type: "string" },
+      category: { type: "string" }, totalSeats: { type: "integer", minimum: 1 },
+      cabinConfig: { type: "string", nullable: true },
+      status: { type: "string", enum: ["AVAILABLE", "ASSIGNED", "IN_SERVICE", "UNDER_MAINTENANCE", "GROUNDED", "RETIRED"] },
+    },
+  },
+  MaintenanceRecord: {
+    type: "object",
+    properties: {
+      id: { type: "string" }, aircraftId: { type: "string" },
+      title: { type: "string" }, kind: { type: "string", enum: ["SCHEDULED", "INSPECTION", "REPAIR"] },
+      dueAt: { type: "string", format: "date-time" },
+      completedAt: { type: "string", format: "date-time", nullable: true },
+      notes: { type: "string", nullable: true },
+      status: { type: "string", enum: ["SCHEDULED", "OVERDUE", "COMPLETED"], description: "Derived, never stored" },
+    },
+  },
+  MaintenanceCreate: {
+    type: "object",
+    required: ["title", "kind", "dueAt"],
+    properties: {
+      title: { type: "string" }, kind: { type: "string", enum: ["SCHEDULED", "INSPECTION", "REPAIR"] },
+      dueAt: { type: "string", format: "date-time" }, notes: { type: "string", nullable: true },
+    },
+  },
+  FlightCreate: {
+    type: "object",
+    required: ["flightNumber", "airline", "origin", "destination", "departureAt", "arrivalAt", "price", "totalSeats"],
+    properties: {
+      flightNumber: { type: "string", description: "Two letters + digits, e.g. SA100; unique per calendar day" },
+      airline: { type: "string" }, origin: { type: "string" }, destination: { type: "string" },
+      departureAt: { type: "string", format: "date-time" }, arrivalAt: { type: "string", format: "date-time" },
+      price: { type: "number", description: "Must be positive" }, currency: { type: "string", default: "NGN" },
+      totalSeats: { type: "integer", minimum: 1 },
+      aircraftId: { type: "string", nullable: true },
+      status: { type: "string", description: "Create only; transitions go through the status endpoint" },
+    },
+  },
+  CrewAssignment: {
+    type: "object",
+    properties: {
+      id: { type: "string" }, flightId: { type: "string" },
+      roleOnFlight: { type: "string", enum: ["CAPTAIN", "FIRST_OFFICER", "LEAD_CABIN_CREW", "CABIN_CREW"] },
+      employee: {
+        type: "object",
+        properties: {
+          id: { type: "string" }, employeeId: { type: "string" }, category: { type: "string" },
+          status: { type: "string" }, name: { type: "string" }, role: { type: "string" },
+        },
+      },
+      createdAt: { type: "string", format: "date-time" },
     },
   },
   Flight: {
@@ -325,6 +564,8 @@ const schemas = {
       durationMinutes: { type: "integer" },
       price: { type: "string", description: "Decimal string, e.g. \"45000.00\"" },
       currency: { type: "string" }, aircraft: { type: "string" },
+      aircraftId: { type: "string", nullable: true }, aircraftRegistration: { type: "string", nullable: true },
+      routeId: { type: "string", nullable: true },
       totalSeats: { type: "integer" }, availableSeats: { type: "integer" }, status: { type: "string" },
     },
   },
@@ -375,6 +616,7 @@ const schemas = {
           flights: { type: "integer" }, upcomingFlights: { type: "integer" }, bookings: { type: "integer" },
           passengers: { type: "integer" }, seatsSold: { type: "integer" },
           bookedRevenue: { type: "string" }, currency: { type: "string" },
+          aircraft: { type: "integer" }, aircraftAvailable: { type: "integer" }, aircraftUnderMaintenance: { type: "integer" },
         },
       },
       occupancy: {
@@ -477,14 +719,14 @@ export function buildOpenApiSpec() {
     openapi: "3.0.3",
     info: {
       title: "Skyline Air API",
-      version: "0.3.0",
+      version: "0.4.0",
       description:
         "Skyline Air booking and administration API. Payments are a stub in this build (no money is collected). " +
         "Admin routes accept either the shared admin API key (x-admin-key header) or a staff bearer JWT whose role holds the route's permission (see src/rbac.ts).",
     },
     tags: [
       { name: "System" }, { name: "Auth" }, { name: "Flights" },
-      { name: "Bookings" }, { name: "Admin" },
+      { name: "Bookings" }, { name: "Admin" }, { name: "Operations" }, { name: "Fleet" },
     ],
     paths,
     components: {
