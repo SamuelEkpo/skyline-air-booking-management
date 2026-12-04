@@ -200,6 +200,56 @@ export default function ManagePage() {
     }
   }
 
+  // Phase 6 — payment actions. "Pay now" asks the backend to start
+  // (or resume) the provider checkout: with Paystack configured it
+  // redirects to the hosted checkout page; under the stub provider
+  // the backend honestly reports that nothing is collected. "Check
+  // status" is the server-side verify — the booking is only marked
+  // paid when the provider confirms it.
+  async function payNow() {
+    if (!booking) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const data = await api<{ authorizationUrl: string | null; note?: string }>(
+        `/api/bookings/${booking.reference}/pay`,
+        { method: "POST" },
+      );
+      if (data.authorizationUrl) {
+        window.location.assign(data.authorizationUrl);
+        return;
+      }
+      setNotice(data.note ?? "No payment gateway is configured, so nothing was charged.");
+      await doLookup(booking.reference);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Payment could not be started.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function verifyPayment() {
+    if (!booking) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const data = await api<{ payment: { status: string } | null }>(
+        `/api/bookings/${booking.reference}/pay/verify`,
+        { method: "POST" },
+      );
+      await doLookup(booking.reference);
+      setNotice(
+        data.payment?.status === "PAID"
+          ? "Payment confirmed by the provider — your tickets are now valid for travel."
+          : "The provider has not confirmed a payment for this booking yet.",
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Payment status could not be verified.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   // Phase 4 — modification helpers. Seat holds do not transfer to the
   // new flight: travellers re-pick from the new flight's seat map (one
   // dropdown per seated traveller) or leave seats to check-in.
@@ -263,10 +313,11 @@ export default function ManagePage() {
       setNotice(
         `Your booking was moved to flight ${data.flight.flightNumber} (${fareClassLabel(data.fareClass)}). ` +
           (diff > 0
-            ? `Fare difference: ${formatMoney(diff, data.currency)} — payment is a stub in this demo, so nothing was charged.`
+            ? `Fare difference: ${formatMoney(diff, data.currency)}.`
             : diff < 0
-              ? `Fare difference: −${formatMoney(Math.abs(diff), data.currency)} — payment is a stub in this demo, so nothing was refunded.`
-              : "No fare difference."),
+              ? `Fare difference: −${formatMoney(Math.abs(diff), data.currency)}.`
+              : "No fare difference.") +
+          (data.modification?.paymentNote ? ` ${data.modification.paymentNote}` : ""),
       );
     } catch (err) {
       const e = err as Error & { code?: string };
@@ -396,7 +447,26 @@ export default function ManagePage() {
               {booking.payment ? (
                 <>
                   {booking.payment.status}{" "}
-                  <span className="badge badge-gold">Stub — no money collected in this demo</span>
+                  {booking.payment.collected ? (
+                    <span className="badge badge-green">Paid via {booking.payment.provider}</span>
+                  ) : booking.payment.provider === "PAYSTACK" ? (
+                    <span className="badge badge-amber">Not paid yet</span>
+                  ) : (
+                    <span className="badge badge-gold">Stub — no money collected (no gateway configured)</span>
+                  )}
+                  {(booking.payment.status === "PENDING" || booking.payment.status === "FAILED") &&
+                    booking.status !== "CANCELLED" && (
+                      <div style={{ marginTop: "0.5rem", display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+                        <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => void payNow()}>
+                          Pay now
+                        </button>
+                        {booking.payment.provider === "PAYSTACK" && (
+                          <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void verifyPayment()}>
+                            I have paid — check status
+                          </button>
+                        )}
+                      </div>
+                    )}
                 </>
               ) : (
                 "—"
@@ -417,7 +487,9 @@ export default function ManagePage() {
                         ) : t.validForTravel ? (
                           <span className="badge badge-green">Valid for travel</span>
                         ) : (
-                          <span className="badge badge-amber">Payment not collected — stub</span>
+                          <span className="badge badge-amber">
+                            {t.payment?.provider === "PAYSTACK" ? "Payment not collected yet" : "Payment not collected — stub"}
+                          </span>
                         )}{" "}
                         <a className="linklike" href={ticketPdfUrl(t.ticketNumber)}>
                           Download PDF
@@ -518,8 +590,9 @@ export default function ManagePage() {
                   <h3 style={{ marginTop: 0 }}>Change flight or class</h3>
                   <p style={{ color: "var(--muted)", fontSize: "0.9rem" }}>
                     Your travellers stay the same. Seat picks do not transfer — re-pick below or
-                    leave seats to check-in. Any fare difference is shown before you confirm; with
-                    the demo payment stub, no money is charged or refunded.
+                    leave seats to check-in. Any fare difference is shown before you confirm; an
+                    unpaid payment follows the new total, and a paid booking is never silently
+                    re-charged — differences on paid bookings settle through the refund flow.
                   </p>
                   <div className="form-grid">
                     <label className="field">

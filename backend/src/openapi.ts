@@ -195,7 +195,7 @@ export const ROUTES: RouteDoc[] = [
   },
   {
     method: "post", path: "/api/bookings", tag: "Bookings",
-    summary: "Create a booking (guest or signed-in; payment is a stub record — no money is collected). Rate-limited. Phase 4: pass passengers[] (named travellers with ADULT/CHILD/INFANT types and optional seat picks) and fareClass; the legacy { seats } shape still works (ECONOMY, lead passenger only). Duplicate booker+traveller+flight bookings are rejected with DUPLICATE_BOOKING unless allowDuplicate is true.",
+    summary: "Create a booking (guest or signed-in; a PENDING payment record is created under the active provider — with no gateway configured the STUB provider collects no money; see POST /api/bookings/{reference}/pay). Rate-limited. Phase 4: pass passengers[] (named travellers with ADULT/CHILD/INFANT types and optional seat picks) and fareClass; the legacy { seats } shape still works (ECONOMY, lead passenger only). Duplicate booker+traveller+flight bookings are rejected with DUPLICATE_BOOKING unless allowDuplicate is true.",
     security: [{ bearerAuth: [] }, {}],
     requestBody: body({
       type: "object",
@@ -238,7 +238,7 @@ export const ROUTES: RouteDoc[] = [
   },
   {
     method: "post", path: "/api/bookings/{reference}/modify", tag: "Bookings",
-    summary: "Modify a CONFIRMED booking (Phase 4): move it to another flight and/or fare class. Seats and seat holds on the old flight are released, travellers are re-priced at the new fares, the fare difference is returned (payment is a stub — no money moves), and the change is audit-logged. Checked-in bookings cannot be modified. Optional seatAssignments re-picks seats on the new flight (one entry per seated passenger, in booking order; null = assign at check-in).",
+    summary: "Modify a CONFIRMED booking (Phase 4): move it to another flight and/or fare class. Seats and seat holds on the old flight are released, travellers are re-priced at the new fares and the fare difference is reported (Phase 6: an unpaid payment follows the new total; a PAID payment is never rewritten — differences on paid bookings settle through the refund flow), and the change is audit-logged. Checked-in bookings cannot be modified. Optional seatAssignments re-picks seats on the new flight (one entry per seated passenger, in booking order; null = assign at check-in).",
     security: [{ bearerAuth: [] }, {}],
     parameters: [{ name: "reference", in: "path", required: true, schema: { type: "string" } }],
     requestBody: body({
@@ -327,6 +327,48 @@ export const ROUTES: RouteDoc[] = [
     },
   },
   {
+    method: "post", path: "/api/bookings/{reference}/pay", tag: "Payments",
+    summary: "Start or resume payment for a booking (Phase 6). With Paystack configured, initializes the hosted checkout and returns authorizationUrl; the payment becomes PAID only via the verified webhook or /pay/verify — never on return from checkout. With no gateway configured (the default STUB provider) it honestly reports that nothing is being collected and the payment stays PENDING. A FAILED payment is retried as a new payment row.",
+    security: [{ bearerAuth: [] }, {}],
+    parameters: [{ name: "reference", in: "path", required: true, schema: { type: "string" } }],
+    responses: {
+      "200": json(ref("PaymentState")),
+      "404": errorResponse("Booking not found"),
+      "409": errorResponse("Booking cancelled or payment not payable"),
+      "502": errorResponse("Payment provider error"),
+      "503": errorResponse("Payment provider not configured"),
+    },
+  },
+  {
+    method: "post", path: "/api/bookings/{reference}/pay/verify", tag: "Payments",
+    summary: "Verify a booking's payment with the provider server-side and apply the verified result (Phase 6): amount and currency must match the payment record or nothing is applied (409 PAYMENT_AMOUNT_MISMATCH, audit-logged). Idempotent — verifying an already-PAID payment is a no-op.",
+    security: [{ bearerAuth: [] }, {}],
+    parameters: [{ name: "reference", in: "path", required: true, schema: { type: "string" } }],
+    responses: {
+      "200": json(ref("PaymentState")),
+      "404": errorResponse("Booking not found"),
+      "409": errorResponse("No payment record, or provider amount/currency mismatch"),
+      "502": errorResponse("Payment provider error"),
+      "503": errorResponse("Payment provider not configured"),
+    },
+  },
+  {
+    method: "get", path: "/api/bookings/{reference}/payment", tag: "Payments",
+    summary: "Current payment state for a booking (Phase 6): status, provider, amount, collected flag and paidAt. No side effects.",
+    parameters: [{ name: "reference", in: "path", required: true, schema: { type: "string" } }],
+    responses: { "200": json(ref("PaymentState")), "404": errorResponse("Booking not found") },
+  },
+  {
+    method: "post", path: "/api/payments/webhook/paystack", tag: "Payments",
+    summary: "Paystack webhook receiver (Phase 6). The x-paystack-signature header (HMAC-SHA512 of the raw body with the server's Paystack secret) is verified before anything is read; charge.success applies the verified payment (idempotent — replays are no-ops), refund.processed / refund.failed settle in-flight refunds. Authentic events always get 200, including deliberately-unapplied ones.",
+    requestBody: { required: true, content: { "application/json": { schema: { type: "object" } } } },
+    responses: {
+      "200": json({ type: "object", properties: { received: { type: "boolean" }, applied: { type: "boolean" } } }),
+      "400": errorResponse("Body was not valid JSON"),
+      "401": errorResponse("Webhook signature did not verify"),
+    },
+  },
+  {
     method: "get", path: "/api/tickets/{ticketNumber}", tag: "Tickets",
     summary: "One e-ticket by its TKT-XXXXXXXX number, with full derived content (passenger, flight, route, times, class, seat, fare, payment state).",
     parameters: [{ name: "ticketNumber", in: "path", required: true, schema: { type: "string" } }],
@@ -388,7 +430,145 @@ export const ROUTES: RouteDoc[] = [
     },
   },
   {
-    method: "get", path: "/api/admin/stats", tag: "Admin", summary: "Dashboard aggregates (real data; booked value is not collected revenue — payments are a stub)",
+    method: "get", path: "/api/admin/payments", tag: "Finance",
+    summary: "Payment ledger (Phase 6, Module J; permission payments:read; audit-logged): every payment with its booking, passenger and flight, newest first; filterable by status and provider.",
+    security: adminAccess, parameters: [limitParam,
+      { name: "status", in: "query", required: false, schema: { type: "string", enum: ["PENDING", "PAID", "FAILED", "REFUNDED", "CANCELLED"] } },
+      { name: "provider", in: "query", required: false, schema: { type: "string" } }],
+    responses: {
+      "200": json({ type: "object", properties: { payments: { type: "array", items: ref("LedgerPayment") } } }),
+      "400": errorResponse("Invalid status filter"),
+      "401": errorResponse("Admin key or authorized staff sign-in required"),
+      "403": errorResponse("Permission denied"),
+    },
+  },
+  {
+    method: "get", path: "/api/admin/finance/summary", tag: "Finance",
+    summary: "Finance summary (Phase 6, Module J; permission finance:read; audit-logged): per currency — collected revenue (payments that reached PAID, by paidAt in the period), processed refunds, expenses, net, and outstanding unpaid payments on live bookings (a current snapshot). Plus which payment provider is active. All figures computed from the payment/refund/expense rows at request time.",
+    security: adminAccess,
+    parameters: [
+      { name: "from", in: "query", required: false, schema: { type: "string", format: "date" } },
+      { name: "to", in: "query", required: false, schema: { type: "string", format: "date" } },
+    ],
+    responses: {
+      "200": json(ref("FinanceSummary")),
+      "400": errorResponse("Invalid from/to dates"),
+      "401": errorResponse("Admin key or authorized staff sign-in required"),
+      "403": errorResponse("Permission denied"),
+    },
+  },
+  {
+    method: "get", path: "/api/admin/finance/revenue", tag: "Finance",
+    summary: "Collected revenue grouped by route, flight, day or month (Phase 6, Module J; permission finance:read): only payments that reached PAID count, keyed on paidAt within the optional period.",
+    security: adminAccess,
+    parameters: [
+      { name: "groupBy", in: "query", required: false, schema: { type: "string", enum: ["route", "flight", "day", "month"], default: "route" } },
+      { name: "from", in: "query", required: false, schema: { type: "string", format: "date" } },
+      { name: "to", in: "query", required: false, schema: { type: "string", format: "date" } },
+    ],
+    responses: {
+      "200": json({ type: "object", properties: { groupBy: { type: "string" }, rows: { type: "array", items: ref("RevenueRow") } } }),
+      "400": errorResponse("Invalid groupBy or dates"),
+      "401": errorResponse("Admin key or authorized staff sign-in required"),
+      "403": errorResponse("Permission denied"),
+    },
+  },
+  {
+    method: "get", path: "/api/admin/finance/expenses", tag: "Finance",
+    summary: "Operating expenses, newest first (Phase 6, Module J; permission finance:read).",
+    security: adminAccess, parameters: [limitParam],
+    responses: {
+      "200": json({ type: "object", properties: { expenses: { type: "array", items: ref("Expense") } } }),
+      "401": errorResponse("Admin key or authorized staff sign-in required"),
+      "403": errorResponse("Permission denied"),
+    },
+  },
+  {
+    method: "post", path: "/api/admin/finance/expenses", tag: "Finance",
+    summary: "Record an operating expense (Phase 6, Module J; permission finance:read — the Module J atom set has no separate finance:write; audit-logged). Amounts are exact decimals.",
+    security: adminAccess,
+    requestBody: body({
+      type: "object",
+      required: ["category", "amount"],
+      properties: {
+        date: { type: "string", format: "date-time", description: "Defaults to now" },
+        category: { type: "string", description: "Free-text category, stored uppercase (e.g. FUEL, MAINTENANCE, SALARIES)" },
+        amount: { type: "number", description: "Must be positive" },
+        currency: { type: "string", default: "NGN" },
+        note: { type: "string", nullable: true },
+      },
+    }),
+    responses: {
+      "201": json({ type: "object", properties: { expense: ref("Expense") } }, "Created"),
+      "400": errorResponse("Validation error"),
+      "401": errorResponse("Admin key or authorized staff sign-in required"),
+      "403": errorResponse("Permission denied"),
+    },
+  },
+  {
+    method: "get", path: "/api/admin/refunds", tag: "Finance",
+    summary: "Refund queue, newest first, filterable by status (Phase 6; permission finance:read; audit-logged). Cancelling a PAID booking auto-creates a REQUESTED refund for the un-refunded remainder.",
+    security: adminAccess, parameters: [limitParam,
+      { name: "status", in: "query", required: false, schema: { type: "string", enum: ["REQUESTED", "APPROVED", "REJECTED", "PROCESSED", "FAILED"] } }],
+    responses: {
+      "200": json({ type: "object", properties: { refunds: { type: "array", items: ref("Refund") } } }),
+      "400": errorResponse("Invalid status filter"),
+      "401": errorResponse("Admin key or authorized staff sign-in required"),
+      "403": errorResponse("Permission denied"),
+    },
+  },
+  {
+    method: "post", path: "/api/admin/refunds", tag: "Finance",
+    summary: "Request a refund against a booking's current payment (Phase 6; permission refunds:request; audit-logged). Only a PAID payment holds money that can go back — anything else is refused with 409 REFUND_NOT_AVAILABLE. Amount defaults to the refundable remainder (payment minus refunds already requested/approved/processed).",
+    security: adminAccess,
+    requestBody: body({
+      type: "object",
+      required: ["bookingReference", "reason"],
+      properties: {
+        bookingReference: { type: "string" },
+        reason: { type: "string" },
+        amount: { type: "number", description: "Optional; defaults to the full refundable remainder" },
+      },
+    }),
+    responses: {
+      "201": json({ type: "object", properties: { refund: ref("Refund") } }, "Created"),
+      "400": errorResponse("Validation error"),
+      "401": errorResponse("Admin key or authorized staff sign-in required"),
+      "403": errorResponse("Permission denied"),
+      "404": errorResponse("Booking not found"),
+      "409": errorResponse("No collected payment to refund"),
+    },
+  },
+  {
+    method: "post", path: "/api/admin/refunds/{id}/approve", tag: "Finance",
+    summary: "Approve a REQUESTED refund and execute it through the payment provider (Phase 6; permission refunds:approve; audit-logged). Outcomes: PROCESSED (settled; the payment flips to REFUNDED when fully covered), gateway-pending (row stays APPROVED until the refund webhook settles it), or FAILED (gateway refused).",
+    security: adminAccess,
+    parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+    responses: {
+      "200": json({ type: "object", properties: { refund: ref("Refund") } }),
+      "401": errorResponse("Admin key or authorized staff sign-in required"),
+      "403": errorResponse("Permission denied"),
+      "404": errorResponse("Refund not found"),
+      "409": errorResponse("Refund is not in REQUESTED state"),
+      "502": errorResponse("Payment provider error"),
+      "503": errorResponse("Payment provider not configured"),
+    },
+  },
+  {
+    method: "post", path: "/api/admin/refunds/{id}/reject", tag: "Finance",
+    summary: "Reject a REQUESTED refund (Phase 6; permission refunds:approve; audit-logged). No provider call is made.",
+    security: adminAccess,
+    parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+    responses: {
+      "200": json({ type: "object", properties: { refund: ref("Refund") } }),
+      "401": errorResponse("Admin key or authorized staff sign-in required"),
+      "403": errorResponse("Permission denied"),
+      "404": errorResponse("Refund not found"),
+      "409": errorResponse("Refund is not in REQUESTED state"),
+    },
+  },
+  {
+    method: "get", path: "/api/admin/stats", tag: "Admin", summary: "Dashboard aggregates (real data; booked value is not collected revenue — collected revenue lives in the Phase 6 finance summary)",
     security: adminAccess,
     responses: { "200": json(ref("AdminStats")), "401": errorResponse("Admin key or authorized staff sign-in required"), "403": errorResponse("Permission denied") },
   },
@@ -824,9 +1004,10 @@ const schemas = {
       payment: {
         nullable: true,
         type: "object",
-        description: "Payment is a STUB in this build: a record exists, collected is always false, no money moves.",
+        description: "Phase 6: the booking's current payment. collected is true only when a verified provider event moved the payment to PAID; with no gateway configured the STUB provider keeps it PENDING and collected false.",
         properties: {
-          status: { type: "string" }, provider: { type: "string" },
+          status: { type: "string", enum: ["PENDING", "PAID", "FAILED", "REFUNDED", "CANCELLED"] }, provider: { type: "string" },
+          providerReference: { type: "string", nullable: true },
           amount: { type: "string" }, currency: { type: "string" }, collected: { type: "boolean" },
         },
       },
@@ -835,7 +1016,7 @@ const schemas = {
   },
   Ticket: {
     type: "object",
-    description: "Phase 5 e-ticket (Module E): one per traveller, issued on booking confirmation. Content is derived from the booking at read time; validForTravel follows the spec rule (confirmed AND payment PAID) and is false while payments are the Phase 6 stub.",
+    description: "Phase 5 e-ticket (Module E): one per traveller, issued on booking confirmation. Content is derived from the booking at read time; validForTravel follows the spec rule (confirmed AND payment PAID) — false while the booking's payment is unpaid (the default STUB provider collects nothing), true once a verified payment is PAID (Phase 6).",
     properties: {
       ticketNumber: { type: "string", description: "TKT-XXXXXXXX, unique" },
       status: { type: "string", enum: ["ISSUED", "VOID"] },
@@ -863,7 +1044,7 @@ const schemas = {
       },
       payment: {
         type: "object",
-        description: "Payment state of the booking. Stub in this build: status PENDING, collected false until a real payment is PAID (Phase 6).",
+        description: "Payment state of the booking (Phase 6): collected is true only for a verified PAID payment.",
         properties: { status: { type: "string", nullable: true }, provider: { type: "string", nullable: true }, collected: { type: "boolean" } },
       },
       validForTravel: { type: "boolean" },
@@ -995,6 +1176,101 @@ const schemas = {
       status: { type: "string", enum: ["ACTIVE", "ON_LEAVE", "SUSPENDED", "TERMINATED"] },
     },
   },
+  PaymentState: {
+    type: "object",
+    description: "Phase 6 payment state for one booking, returned by the /pay, /pay/verify and /payment endpoints.",
+    properties: {
+      reference: { type: "string" },
+      bookingStatus: { type: "string" },
+      payment: {
+        nullable: true,
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          status: { type: "string", enum: ["PENDING", "PAID", "FAILED", "REFUNDED", "CANCELLED"] },
+          provider: { type: "string", nullable: true, description: "STUB (no gateway configured) or PAYSTACK" },
+          providerReference: { type: "string", nullable: true },
+          amount: { type: "string", description: "Decimal string" },
+          currency: { type: "string" },
+          collected: { type: "boolean", description: "True only when status is PAID" },
+          paidAt: { type: "string", format: "date-time", nullable: true },
+        },
+      },
+      authorizationUrl: { type: "string", nullable: true, description: "Provider hosted-checkout URL when a gateway initialized the payment; null under the stub" },
+      applied: { type: "boolean", description: "On /pay/verify: whether this call changed the payment" },
+      duplicate: { type: "boolean" },
+      note: { type: "string" },
+    },
+  },
+  LedgerPayment: {
+    type: "object",
+    description: "Phase 6 payment-ledger row (Module J): one payment with its booking, passenger and flight context.",
+    properties: {
+      id: { type: "string" },
+      bookingReference: { type: "string" },
+      passenger: { type: "object", properties: { name: { type: "string" }, email: { type: "string" } } },
+      flight: { type: "object", properties: { flightNumber: { type: "string" }, route: { type: "string" }, departureAt: { type: "string", format: "date-time" } } },
+      amount: { type: "string", description: "Decimal string" },
+      currency: { type: "string" },
+      status: { type: "string", enum: ["PENDING", "PAID", "FAILED", "REFUNDED", "CANCELLED"] },
+      provider: { type: "string", nullable: true },
+      providerReference: { type: "string", nullable: true },
+      paidAt: { type: "string", format: "date-time", nullable: true },
+      createdAt: { type: "string", format: "date-time" },
+      updatedAt: { type: "string", format: "date-time" },
+    },
+  },
+  Refund: {
+    type: "object",
+    description: "Phase 6 refund (Module J): requested against a PAID payment, approved/rejected by finance staff, executed through the payment provider. Status flow: REQUESTED → APPROVED (gateway settling) → PROCESSED / FAILED, or REQUESTED → REJECTED.",
+    properties: {
+      id: { type: "string" },
+      paymentId: { type: "string" },
+      bookingId: { type: "string" },
+      bookingReference: { type: "string", nullable: true },
+      amount: { type: "string", description: "Decimal string" },
+      currency: { type: "string" },
+      reason: { type: "string" },
+      status: { type: "string", enum: ["REQUESTED", "APPROVED", "REJECTED", "PROCESSED", "FAILED"] },
+      requestedBy: { type: "string" },
+      approvedBy: { type: "string", nullable: true },
+      providerReference: { type: "string", nullable: true },
+      processedAt: { type: "string", format: "date-time", nullable: true },
+      createdAt: { type: "string", format: "date-time" },
+      updatedAt: { type: "string", format: "date-time" },
+    },
+  },
+  Expense: {
+    type: "object",
+    description: "Phase 6 operating expense (Module J minimal scope): a dated, categorised money-out record entered by finance staff.",
+    properties: {
+      id: { type: "string" },
+      date: { type: "string", format: "date-time" },
+      category: { type: "string" },
+      amount: { type: "string", description: "Decimal string" },
+      currency: { type: "string" },
+      note: { type: "string", nullable: true },
+      createdBy: { type: "string" },
+      createdAt: { type: "string", format: "date-time" },
+    },
+  },
+  RevenueRow: {
+    type: "object",
+    properties: {
+      key: { type: "string" }, label: { type: "string" }, currency: { type: "string" },
+      payments: { type: "integer", description: "Count of payments that reached PAID in the group" },
+      amount: { type: "string", description: "Collected amount, decimal string" },
+    },
+  },
+  FinanceSummary: {
+    type: "object",
+    description: "Phase 6 finance summary (Module J). Per currency: collectedRevenue counts payments that reached PAID (by paidAt, so fully-refunded payments still show the money that was collected), refundsProcessed counts PROCESSED refunds (by processedAt), expenses by date, net = collected − refunds − expenses, outstanding is a current snapshot of PENDING payments on live bookings.",
+    properties: {
+      period: { type: "object", properties: { from: { type: "string", format: "date-time", nullable: true }, to: { type: "string", format: "date-time", nullable: true } } },
+      currencies: { type: "object", additionalProperties: { type: "object" } },
+      provider: { type: "object", properties: { active: { type: "string" }, paystackConfigured: { type: "boolean" } } },
+    },
+  },
 };
 
 export function buildOpenApiSpec() {
@@ -1014,14 +1290,15 @@ export function buildOpenApiSpec() {
     openapi: "3.0.3",
     info: {
       title: "Skyline Air API",
-      version: "0.5.0",
+      version: "0.6.0",
       description:
-        "Skyline Air booking and administration API. Payments are a stub in this build (no money is collected). " +
+        "Skyline Air booking and administration API. Phase 6: payments run through a provider layer — Paystack when PAYSTACK_SECRET_KEY is configured, otherwise an honest stub that collects nothing; a payment is PAID only on a verified provider event. " +
         "Admin routes accept either the shared admin API key (x-admin-key header) or a staff bearer JWT whose role holds the route's permission (see src/rbac.ts).",
     },
     tags: [
       { name: "System" }, { name: "Auth" }, { name: "Flights" },
       { name: "Bookings" }, { name: "Admin" }, { name: "Operations" }, { name: "Fleet" },
+      { name: "Tickets" }, { name: "Boarding" }, { name: "Payments" }, { name: "Finance" },
     ],
     paths,
     components: {

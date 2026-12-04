@@ -390,3 +390,159 @@ charged or refunded. Real gateway integration is Phase 6.
   voids the payment stub, as before).
 - Round-trip bookings made from the home page pick seats on the outbound
   leg only; return-leg seats are assigned at check-in.
+
+## Phase 6 — Financial operations (2026-12-04, branch `phase6-finance`)
+
+Implements roadmap §5 Phase 6 in full: the PostgreSQL migration gate,
+the provider-agnostic payment layer with the Paystack adapter,
+refunds, and the Module J finance basics. **Not deployed, not merged
+to main.** Nothing in this phase touches a live gateway, a live key,
+or the production database.
+
+### 1. PostgreSQL gate (roadmap §6.1)
+
+- `backend/prisma/schema.prisma` now targets PostgreSQL
+  (`provider = "postgresql"`). The SQLite file, its migrations and the
+  hand-restored schema copy are gone; the Phase 6 schema is the single
+  source of truth.
+- Real enums replace free-text status/role strings: `UserRole` (the
+  15 spec roles plus the legacy `ADMIN` alias), `FlightStatus` (8),
+  `BookingStatus`, `PaymentStatus` (PENDING/PAID/FAILED/REFUNDED/
+  CANCELLED), `TicketStatus`, `EmployeeStatus`, `EmployeeCategory`,
+  `AircraftStatus`, `MaintenanceKind`, `CrewRoleOnFlight`,
+  `PassengerType`, `FareClass`, and the new `RefundStatus`.
+- Money is `Decimal @db.Decimal(10, 2)` everywhere (flight price,
+  booking totals, per-passenger fares, ticket fares, payments,
+  refunds, expenses). The API still serialises money as decimal
+  strings; a test proves three ₦33,333.33 payments total exactly
+  ₦99,999.99 in the finance summary (no float drift).
+- One clean initial migration:
+  `prisma/migrations/20261204081109_phase6_postgres_finance` (the
+  timestamp is the migration tool's; the name is ours). Seed parity
+  verified on PostgreSQL: 304 flights, 11 airports, 18 routes,
+  18 aircraft, 8 passengers, 10 bookings.
+- `AuditLog.metadata` deliberately stays a JSON-encoded text column
+  (audit payloads are free-form; nothing queries inside them).
+- **How PostgreSQL was stood up for verification in this VM** (no
+  Docker, no system packages): portable PostgreSQL 16.4 binaries
+  (Zonky embedded release) unpacked under the workspace, run as a
+  dedicated unprivileged user on 127.0.0.1:5433 with databases
+  `skyline_dev` / `skyline_test`. Tests select it via
+  `TEST_DATABASE_URL`; the `pretest` script migrates + seeds the test
+  database on every run. Any PostgreSQL 14+ works the same way.
+- **Rollback / environment note:** `DATABASE_URL` (and
+  `TEST_DATABASE_URL` for tests) is the only switch — the code has no
+  database-specific branches beyond Prisma. Rolling back means
+  checking out `phase5-ticketing` (SQLite) again; the PostgreSQL
+  database is additive and nothing on Render was changed. Production
+  Postgres hosting (roadmap §6.2, e.g. Neon) is Samuel's decision and
+  has **not** been made or provisioned.
+
+### 2. Payment layer (roadmap §5 Phase 6 items 2–3, §6.3)
+
+- `backend/src/payments.ts`: a `PaymentProvider` interface
+  (initialize / verify / refund / verifyWebhookSignature) with two
+  implementations:
+  - **STUB** — the default when no gateway is configured. It can
+    never report a payment as PAID; `/pay` returns no checkout URL
+    and an explicit "payments are not being collected" note.
+  - **Paystack** — active only when `PAYSTACK_SECRET_KEY` is set
+    (env-read lazily, so tests can toggle it). Implements
+    initialize (minor units), verify (status mapping), refund, and
+    webhook signature verification (HMAC-SHA512 over the raw body,
+    constant-time compare) against `https://api.paystack.co`
+    (`PAYSTACK_API_BASE_URL` overrides it — that is how the tests
+    point it at a local stub gateway; no live call was made).
+- Endpoints: `POST /api/bookings/:reference/pay` (starts/resumes
+  checkout; a FAILED payment retries as a new payment row),
+  `POST /api/bookings/:reference/pay/verify` (server-side verify —
+  the client's word is never taken), `GET
+  /api/bookings/:reference/payment`, and `POST
+  /api/payments/webhook/paystack` (raw body, signature first,
+  idempotent).
+- `applyVerifiedPayment()` is the single funnel for PAID/FAILED
+  transitions: duplicates are no-ops, and an amount/currency mismatch
+  applies nothing and writes a `payments.mismatch` audit row. Tickets
+  needed no changes — `validForTravel` derives from the payment
+  state, so a verified payment flips tickets to valid automatically
+  (tested).
+- Booking confirmation is **not** gated on payment: roadmap §6.5 is
+  still Samuel's open decision, so the Phase 1–5 confirm-immediately
+  behaviour is unchanged.
+- A PENDING payment created under the stub can still be paid after a
+  gateway is configured (it adopts the active provider at initialize
+  time); a payment that already has a provider reference always
+  verifies/refunds through its own provider.
+
+### 3. Refunds (roadmap §5 Phase 6 item 4)
+
+- New `Refund` model and workflow: REQUESTED → approve executes
+  through the provider → PROCESSED (payment flips to REFUNDED when
+  fully covered), gateway-pending stays APPROVED until the
+  `refund.processed`/`refund.failed` webhook settles it, REJECTED
+  and FAILED are terminal records. Partial refunds are supported; the
+  refundable remainder (payment − refunds in flight/processed) is
+  enforced.
+- Cancelling a PAID booking auto-creates a REQUESTED refund for the
+  un-refunded remainder (`system:booking-cancelled`).
+- Refusing honestly: a refund against an unpaid booking is a 409 —
+  under the stub there is no collected money to return.
+- Permissions reuse the existing Module J atoms (no new atoms — the
+  RBAC matrix is pinned by tests): request = `refunds:request`
+  (Customer Service), approve/reject = `refunds:approve` (Finance
+  Manager), queue read = `finance:read`.
+
+### 4. Finance basics (Module J)
+
+- `GET /api/admin/payments` — the payment ledger (payments:read).
+- `GET /api/admin/finance/summary` — per currency: collected revenue
+  (payments that reached PAID, by the new `Payment.paidAt`), processed
+  refunds, expenses, net, and outstanding unpaid payments on live
+  bookings; plus which provider is active (finance:read).
+- `GET /api/admin/finance/revenue?groupBy=route|flight|day|month` —
+  collected revenue groupings (finance:read).
+- `Expense` model + `GET/POST /api/admin/finance/expenses` — the
+  roadmap's minimal expense scope (finance:read gates both; the
+  Module J atom set has no finance:write — documented in the code).
+- Admin UI: a self-gating Finance section on /admin (summary cards,
+  revenue-by-route, ledger, refund queue with approve/reject, refund
+  request and expense forms, and an honest banner naming the active
+  provider). The passenger manage page shows the real payment state
+  with Pay now / "I have paid — check status" actions, and ticket
+  badges now distinguish "not paid yet" (gateway) from the stub.
+- All figures are computed from the rows at request time — no stored
+  aggregates, no hardcoded numbers (spec §12 rule 2).
+
+### Tests & verification (this VM, 2026-12-04)
+
+- Backend: **145 tests passing against PostgreSQL** (129 pre-existing
+  + 16 new in `tests/phase6.test.ts`), including Decimal exactness,
+  enum rejection, stub honesty, Paystack adapter unit tests with an
+  injected fetch, and full initialize → verify/webhook → PAID →
+  ticket-valid flows plus the refund lifecycle against a **local stub
+  Paystack HTTP server** — no live Paystack call, no real key.
+- Three pre-existing tests changed for the enum gate, with assertions
+  preserved: two used invented role strings ("FINANCE_OFFICER",
+  "REVENUE_ANALYST") as wrong-role probes — now real roles lacking
+  the permission (FINANCE_MANAGER / PILOT); the rbac "unknown role"
+  API probe now uses PILOT (a "WIZARD" user can no longer exist —
+  the fail-closed unit assertions on `canonicalRole` are unchanged).
+- OpenAPI inventory now pins **55 paths** (11 new: the 3 booking
+  payment routes, the webhook, the ledger, summary, revenue,
+  expenses ×2 methods, refunds ×2 + approve/reject).
+- Backend `tsc`, frontend typecheck and frontend production build
+  all pass.
+
+### Gated on Samuel (go-live steps, NOT done here)
+
+1. Create the Paystack account (dashboard.paystack.com) — Samuel.
+2. Provide the **test** secret key (`sk_test_…`) through the secure
+   route and set it as `PAYSTACK_SECRET_KEY` on the backend; register
+   the webhook URL `https://<backend-host>/api/payments/webhook/paystack`
+   in the Paystack dashboard.
+3. Run the sandbox checklist end-to-end with a Paystack test card
+   (initialize → hosted checkout → webhook + verify → refund).
+4. Choose production PostgreSQL hosting (roadmap §6.2) and set the
+   production `DATABASE_URL`; run `prisma migrate deploy`.
+5. Decide roadmap §6.5 (pay-gating vs pay-later) before any public
+   launch; go live with `sk_live_…` only after 1–4 check out.

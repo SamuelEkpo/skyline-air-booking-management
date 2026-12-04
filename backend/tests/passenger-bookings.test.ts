@@ -1,3 +1,4 @@
+import type { BookingStatus, UserRole } from "@prisma/client";
 import { describe, it, expect, beforeEach, afterAll } from "vitest";
 import request from "supertest";
 import { app } from "../src/app";
@@ -41,7 +42,7 @@ async function tokenForRole(role: string): Promise<string> {
       firstName: "Role",
       lastName: role,
       email: `pb-role-${seq}@example.com`,
-      role,
+      role: role as UserRole,
       passwordHash: await hashPassword("password123"),
     },
   });
@@ -73,9 +74,9 @@ async function seedPassengersWithBookings() {
         userId,
         flightId: flight!.id,
         seats,
-        totalAmount: flight!.price * seats,
+        totalAmount: Number(flight!.price) * seats,
         currency: flight!.currency,
-        status,
+        status: status as BookingStatus,
         createdAt,
       },
     });
@@ -114,7 +115,7 @@ describe("GET /api/admin/passengers/:id/bookings", () => {
     expect(first.seats).toBe(2);
     expect(first.status).toBe("CONFIRMED");
     // Amount is the API's money-string formatting of price x seats.
-    expect(first.totalAmount).toBe((flight.price * 2).toFixed(2));
+    expect(first.totalAmount).toBe((Number(flight.price) * 2).toFixed(2));
     expect(first.currency).toBe(flight.currency);
     expect(first.flight.origin).toBe("LOS");
     expect(first.flight.destination).toBe("ABV");

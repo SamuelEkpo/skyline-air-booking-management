@@ -1,3 +1,4 @@
+import type { UserRole } from "@prisma/client";
 import "./phase4-env"; // must stay first: raises the booking rate limit before src/app loads
 import { describe, it, expect, beforeEach } from "vitest";
 import request from "supertest";
@@ -94,7 +95,7 @@ async function tokenForRole(role: string): Promise<string> {
       firstName: "Role",
       lastName: role,
       email: `p5-role-${roleSeq}@example.com`,
-      role,
+      role: role as UserRole,
       passwordHash: await hashPassword("password123"),
     },
   });
@@ -402,7 +403,7 @@ describe("staff boarding validation", () => {
     const { pass } = await checkedInPass();
     expect((await request(app).post("/api/admin/boarding/validate").send({ payload: pass.qrPayload })).status).toBe(401);
 
-    const finance = await tokenForRole("FINANCE_OFFICER");
+    const finance = await tokenForRole("FINANCE_MANAGER");
     const denied = await request(app).post("/api/admin/boarding/validate")
       .set("Authorization", `Bearer ${finance}`)
       .send({ payload: pass.qrPayload });
@@ -449,7 +450,7 @@ describe("admin ticket search", () => {
     expect(found.body.tickets[0].ticketNumber).toBe(number);
 
     expect((await request(app).get("/api/admin/tickets")).status).toBe(401);
-    const analyst = await tokenForRole("REVENUE_ANALYST");
+    const analyst = await tokenForRole("PILOT");
     const denied = await request(app).get("/api/admin/tickets").set("Authorization", `Bearer ${analyst}`);
     expect(denied.status).toBe(403);
     const csr = await tokenForRole("CUSTOMER_SERVICE_REPRESENTATIVE");

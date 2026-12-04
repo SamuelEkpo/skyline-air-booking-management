@@ -317,7 +317,9 @@ export default function AccountPage() {
                       ) : t.validForTravel ? (
                         <span className="badge badge-green">Valid for travel</span>
                       ) : (
-                        <span className="badge badge-amber">Payment not collected — stub</span>
+                        <span className="badge badge-amber">
+                          {t.payment?.provider === "PAYSTACK" ? "Payment not collected yet" : "Payment not collected — stub"}
+                        </span>
                       )}
                       {pass
                         ? ` · Boarding pass: seat ${pass.seat ?? "lap infant"}, gate ${pass.gate}${pass.boardedAt ? " · Boarded" : ""}`

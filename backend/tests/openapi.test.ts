@@ -25,6 +25,10 @@ const EXPECTED_PATHS: Record<string, string[]> = {
   "/api/bookings/{reference}/check-in": ["post"],
   "/api/bookings/{reference}/modify": ["post"],
   "/api/bookings/{reference}/tickets": ["get"],
+  "/api/bookings/{reference}/pay": ["post"],
+  "/api/bookings/{reference}/pay/verify": ["post"],
+  "/api/bookings/{reference}/payment": ["get"],
+  "/api/payments/webhook/paystack": ["post"],
   "/api/bookings/{reference}/passengers/{passengerId}/check-in": ["post"],
   "/api/bookings/{reference}/passengers/{passengerId}/boarding-pass": ["get"],
   "/api/tickets/{ticketNumber}": ["get"],
@@ -52,6 +56,13 @@ const EXPECTED_PATHS: Record<string, string[]> = {
   "/api/admin/flights/{id}/status": ["post"],
   "/api/admin/flights/{id}/crew": ["get", "post"],
   "/api/admin/flights/{id}/crew/{assignmentId}": ["delete"],
+  "/api/admin/payments": ["get"],
+  "/api/admin/finance/summary": ["get"],
+  "/api/admin/finance/revenue": ["get"],
+  "/api/admin/finance/expenses": ["get", "post"],
+  "/api/admin/refunds": ["get", "post"],
+  "/api/admin/refunds/{id}/approve": ["post"],
+  "/api/admin/refunds/{id}/reject": ["post"],
 };
 
 describe("GET /openapi.json", () => {

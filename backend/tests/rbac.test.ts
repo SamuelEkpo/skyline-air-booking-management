@@ -1,3 +1,4 @@
+import type { UserRole } from "@prisma/client";
 import { describe, it, expect, beforeEach } from "vitest";
 import request from "supertest";
 import { app } from "../src/app";
@@ -36,7 +37,7 @@ async function tokenForRole(role: string): Promise<string> {
       firstName: "Role",
       lastName: role,
       email: `role-${seq}@example.com`,
-      role,
+      role: role as UserRole,
       passwordHash: "$2a$10$invalidinvalidinvalidinvalidinvalidinvalidinvalidinva",
     },
   });
@@ -140,8 +141,14 @@ describe("authorization matrix — GET /api/admin/stats (admin:dashboard)", () =
     }
   });
 
-  it("403 for an unknown role and 401 for a garbage token", async () => {
-    const token = await tokenForRole("WIZARD");
+  it("403 for a role without the permission and 401 for a garbage token", async () => {
+    // Phase 6 note: this test previously stored a user with the
+    // made-up role "WIZARD" to prove unknown roles fail closed. The
+    // PostgreSQL UserRole enum now makes such a row impossible to
+    // store at all — the fail-closed unit behaviour is still covered
+    // above (canonicalRole("WIZARD") === null) — so the API-level
+    // check uses a real role that simply lacks admin:dashboard.
+    const token = await tokenForRole("PILOT");
     const res = await request(app).get("/api/admin/stats").set("Authorization", `Bearer ${token}`);
     expect(res.status).toBe(403);
 

@@ -20,6 +20,7 @@
 // Per-traveller fares are rounded to 2 decimal places (the API's money
 // precision) and a booking's total is the sum of its travellers' fares.
 
+import { Prisma } from "@prisma/client";
 import { prisma } from "./prisma";
 
 export const FARE_CLASSES = ["ECONOMY", "PREMIUM_ECONOMY", "BUSINESS", "FIRST"] as const;
@@ -166,8 +167,10 @@ export interface FareClassInfo {
   available: number;
 }
 
+// Flight rows carry Decimal prices on PostgreSQL (Phase 6); helpers
+// that only need the numeric fare accept either shape and convert.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-type FlightLike = { id: string; price: number; totalSeats: number; availableSeats: number };
+type FlightLike = { id: string; price: number | Prisma.Decimal; totalSeats: number; availableSeats: number };
 
 // Seats sold per class on one flight (non-cancelled bookings).
 export async function classSoldMap(flightId: string): Promise<Record<FareClass, number>> {
@@ -194,7 +197,7 @@ export async function fareClassesForFlight(
   const caps = classCapacities(flight.totalSeats);
   return FARE_CLASSES.map((fareClass) => ({
     fareClass,
-    price: money(fareFor(flight.price, fareClass, "ADULT")),
+    price: money(fareFor(Number(flight.price), fareClass, "ADULT")),
     capacity: caps[fareClass],
     available: Math.max(0, Math.min(caps[fareClass] - sold[fareClass], flight.availableSeats)),
   }));
@@ -227,7 +230,7 @@ export async function fareClassesForFlights(
       f.id,
       FARE_CLASSES.map((fareClass) => ({
         fareClass,
-        price: money(fareFor(f.price, fareClass, "ADULT")),
+        price: money(fareFor(Number(f.price), fareClass, "ADULT")),
         capacity: caps[fareClass],
         available: Math.max(0, Math.min(caps[fareClass] - sold[fareClass], f.availableSeats)),
       })),

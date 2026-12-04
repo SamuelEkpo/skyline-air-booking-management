@@ -1,3 +1,4 @@
+import type { UserRole } from "@prisma/client";
 import { describe, it, expect, beforeEach, afterAll } from "vitest";
 import request from "supertest";
 import { app } from "../src/app";
@@ -38,7 +39,7 @@ async function tokenForRole(role: string): Promise<string> {
       firstName: "Role",
       lastName: role,
       email: `staff-role-${seq}@example.com`,
-      role,
+      role: role as UserRole,
       passwordHash: await hashPassword("password123"),
     },
   });

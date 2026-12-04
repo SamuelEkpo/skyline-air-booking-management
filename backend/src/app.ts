@@ -1,4 +1,5 @@
 import express, { Request, Response } from "express";
+import { Prisma, type PaymentStatus, type RefundStatus } from "@prisma/client";
 import cors from "cors";
 import helmet from "helmet";
 import rateLimit from "express-rate-limit";
@@ -56,9 +57,20 @@ import {
   validateTravellers,
   seatedCount,
   totalFare,
+  roundMoney,
   findDuplicateBooking,
   type TravellerInput,
 } from "./reservations";
+import {
+  activeProvider,
+  providerForPayment,
+  providerReferenceFor,
+  applyVerifiedPayment,
+  refundableAmount,
+  refreshPaymentRefundState,
+  paystackConfigured,
+  ProviderNotConfiguredError,
+} from "./payments";
 import {
   FLIGHT_STATUSES,
   isFlightStatus,
@@ -83,6 +95,12 @@ export const app = express();
 // existing frontend (cors() defaults, unchanged behaviour) + JSON body.
 app.use(helmet());
 app.use(cors());
+// Phase 6: the Paystack webhook must see the RAW request body — its
+// signature is an HMAC of the exact bytes — so this path gets the raw
+// parser before the JSON parser below (body-parser marks the request
+// as read, and express.json() then skips it). The handler itself is
+// registered in the Phase 6 payments section.
+app.use("/api/payments/webhook", express.raw({ type: "*/*", limit: "1mb" }));
 app.use(express.json());
 
 // Rate limiting (spec §7). Limits are per-IP and env-tunable; the 429
@@ -115,8 +133,12 @@ function error(res: Response, status: number, code: string, message: string) {
   return res.status(status).json({ error: { code, message } });
 }
 
-function money(n: number): string {
-  return n.toFixed(2);
+// Money is Decimal(10,2) in the database (Phase 6); the API has
+// always formatted amounts as strings, so every money value funnels
+// through here. Accepts a JS number (computed fares) or a Prisma
+// Decimal (stored amounts) and renders exactly two decimal places.
+function money(n: number | Prisma.Decimal): string {
+  return Number(n).toFixed(2);
 }
 
 // The schema has no aircraft column in this build, so the aircraft type is
@@ -235,16 +257,18 @@ function bookingJson(b: any) {
       email: b.user.email,
     },
     flight: flightJson(b.flight),
-    // Payment is a STUB in this build (docs/mvp-scope.md): a record is
-    // created so the flow and dashboard can show its status, but no real
-    // payment provider is integrated and no money is ever collected.
+    // Payment state (Phase 6, src/payments.ts): `collected` is the
+    // real state — true only when the payment's provider has verified
+    // the money (status PAID). With the default STUB provider nothing
+    // is ever collected, exactly as before Phase 6.
     payment: payment
       ? {
           status: payment.status,
           provider: payment.provider,
+          providerReference: payment.providerReference ?? null,
           amount: money(payment.amount),
           currency: payment.currency,
-          collected: false,
+          collected: payment.status === "PAID",
         }
       : null,
     createdAt: b.createdAt.toISOString(),
@@ -455,7 +479,7 @@ app.get("/api/flights/search", async (req: Request, res: Response) => {
   const maxDuration = req.query.maxDurationMinutes ? Number(req.query.maxDurationMinutes) : null;
   const applyFilters = (list: NonNullable<typeof outbound>) =>
     list.filter((f) => {
-      if (maxPrice !== null && f.price > maxPrice) return false;
+      if (maxPrice !== null && Number(f.price) > maxPrice) return false;
       if (airline && f.airline !== airline) return false;
       if (maxDuration !== null && (f.arrivalAt.getTime() - f.departureAt.getTime()) / 60000 > maxDuration) return false;
       return true;
@@ -646,8 +670,8 @@ app.post("/api/bookings", bookingLimiter, optionalAuth, async (req: Request, res
       data: { availableSeats: { decrement: seatsNeeded } },
     });
     const total = travellers
-      ? totalFare(fresh.price, fareClass, travellers)
-      : Math.round(fresh.price * seatsNeeded * 100) / 100;
+      ? totalFare(Number(fresh.price), fareClass, travellers)
+      : Math.round(Number(fresh.price) * seatsNeeded * 100) / 100;
     const created = await tx.booking.create({
       data: {
         reference,
@@ -674,7 +698,7 @@ app.post("/api/bookings", bookingLimiter, optionalAuth, async (req: Request, res
             lastName: t.lastName,
             type: t.type,
             fareClass,
-            fareAmount: fareFor(fresh.price, fareClass, t.type),
+            fareAmount: fareFor(Number(fresh.price), fareClass, t.type),
             seat: t.seat ?? null,
           },
         });
@@ -701,15 +725,18 @@ app.post("/api/bookings", bookingLimiter, optionalAuth, async (req: Request, res
       createdPassengers.push(bp);
     }
     await createTicketsForPassengers(tx, created, createdPassengers);
-    // Payment STUB: record the intent only. No provider is integrated and
-    // no money is collected in this build (docs/mvp-scope.md).
+    // Payment record (Phase 6, src/payments.ts): created under the
+    // ACTIVE provider — Paystack when PAYSTACK_SECRET_KEY is
+    // configured, otherwise the STUB, which records intent only and
+    // collects nothing. The row starts PENDING; it can only reach
+    // PAID through a verified provider event (see /pay + webhook).
     await tx.payment.create({
       data: {
         bookingId: created.id,
         amount: total,
         currency: fresh.currency,
         status: "PENDING",
-        provider: "STUB",
+        provider: activeProvider().name,
       },
     });
     return tx.booking.findUnique({
@@ -767,12 +794,39 @@ app.post("/api/bookings/:reference/cancel", async (req: Request, res: Response) 
       where: { id: booking.flightId },
       data: { availableSeats: { increment: booking.seats } },
     });
-    // Void the payment stub alongside the booking (nothing was collected,
-    // so this is a status change only — never a refund).
+    // Void an unpaid payment alongside the booking (nothing was
+    // collected on it, so this is a status change only — never a
+    // refund).
     await tx.payment.updateMany({
       where: { bookingId: booking.id, status: "PENDING" },
       data: { status: "CANCELLED" },
     });
+    // Phase 6: a PAID payment on a cancelled booking is real money
+    // owed back. Cancellation raises a refund request for the
+    // un-refunded remainder; finance approves/executes it through
+    // the refund workflow (POST /api/admin/refunds/:id/approve).
+    // With the stub provider no payment is ever PAID, so this loop
+    // is empty and cancellation stays refund-free, as before.
+    const paidPayments = await tx.payment.findMany({ where: { bookingId: booking.id, status: "PAID" } });
+    for (const p of paidPayments) {
+      const held = await tx.refund.aggregate({
+        _sum: { amount: true },
+        where: { paymentId: p.id, status: { in: ["REQUESTED", "APPROVED", "PROCESSED"] } },
+      });
+      const remaining = roundMoney(Number(p.amount) - Number(held._sum.amount ?? 0));
+      if (remaining > 0) {
+        await tx.refund.create({
+          data: {
+            paymentId: p.id,
+            bookingId: booking.id,
+            amount: remaining,
+            currency: p.currency,
+            reason: "Booking cancelled",
+            requestedBy: "system:booking-cancelled",
+          },
+        });
+      }
+    }
     // Phase 5: void every ticket on the booking and remove any
     // boarding passes — a cancelled booking's QR must never validate.
     // The ticket rows stay (status VOID) as the record of what was
@@ -1205,9 +1259,9 @@ app.post("/api/bookings/:reference/modify", optionalAuth, async (req: Request, r
     if (dup) return duplicateError(res, dup.reference);
   }
 
-  const oldTotal = booking.totalAmount;
+  const oldTotal = Number(booking.totalAmount);
   const newTotal = Math.round(
-    pricingTypes.reduce((s, t) => s + fareFor(newFlight.price, targetClass, t), 0) * 100,
+    pricingTypes.reduce((s, t) => s + fareFor(Number(newFlight.price), targetClass, t), 0) * 100,
   ) / 100;
 
   let failure: string | null = null;
@@ -1228,7 +1282,7 @@ app.post("/api/bookings/:reference/modify", optionalAuth, async (req: Request, r
         data: {
           seat,
           fareClass: targetClass,
-          fareAmount: legacyShape ? newTotal : fareFor(newFlight.price, targetClass, p.type),
+          fareAmount: legacyShape ? newTotal : fareFor(Number(newFlight.price), targetClass, p.type),
         },
       });
       if (seat) {
@@ -1242,11 +1296,13 @@ app.post("/api/bookings/:reference/modify", optionalAuth, async (req: Request, r
     for (const p of travellers.filter((t: any) => t.type === "INFANT")) {
       await tx.bookingPassenger.update({
         where: { id: p.id },
-        data: { fareClass: targetClass, fareAmount: fareFor(newFlight.price, targetClass, "INFANT") },
+        data: { fareClass: targetClass, fareAmount: fareFor(Number(newFlight.price), targetClass, "INFANT") },
       });
     }
-    // The payment stub follows the new total (still PENDING, still
-    // collected: false — no money moves in this build).
+    // An unpaid (PENDING) payment follows the new total. A PAID
+    // payment is deliberately NOT rewritten: the fare difference on a
+    // paid booking is settled through the payment/refund flow
+    // (Phase 6), and the response reports it below.
     await tx.payment.updateMany({
       where: { bookingId: booking.id, status: "PENDING" },
       data: { amount: newTotal, currency: newFlight.currency },
@@ -1311,10 +1367,15 @@ app.post("/api/bookings/:reference/modify", optionalAuth, async (req: Request, r
       previousTotal: money(oldTotal),
       fareDifference: money(fareDifference),
       seatsReleased: true,
-      // Payments are a stub: the difference is what WOULD be payable
-      // (positive) or refundable (negative) once a real gateway exists;
-      // nothing is charged or refunded by this build.
-      paymentNote: "Payment is a stub in this build — the fare difference is recorded but no money is charged or refunded.",
+      // The fare difference is reported, not silently settled: on an
+      // unpaid booking the PENDING payment now carries the new total;
+      // on a PAID booking the difference is payable (positive) or
+      // refundable through the refund workflow (negative) — this
+      // endpoint never charges a card itself.
+      paymentNote:
+        fareDifference === 0
+          ? "No fare difference: the payment state is unchanged."
+          : "The fare difference is recorded on the booking. Unpaid bookings pay the new total; for paid bookings the difference is settled via the payment/refund workflow — no card is charged by this action.",
     },
   });
 });
@@ -1366,6 +1427,659 @@ app.get("/api/tickets/:ticketNumber/pdf", async (req: Request, res: Response) =>
   res.setHeader("Content-Type", "application/pdf");
   res.setHeader("Content-Disposition", `attachment; filename="skyline-ticket-${ticket.ticketNumber}.pdf"`);
   return res.send(pdf);
+});
+
+// ---------------------------------------------------------------------------
+// Payments, refunds & finance (Phase 6, Module J).
+//
+// Flow: a booking is created with a PENDING payment under the active
+// provider (src/payments.ts). POST /pay initializes the gateway
+// checkout (Paystack hosted page) and returns its URL; the payment
+// becomes PAID only through the signature-verified webhook or the
+// server-side /pay/verify call — applyVerifiedPayment is the single
+// funnel, and tickets derive validForTravel from the payment state,
+// so nothing else needs to change when money lands. With no gateway
+// configured the STUB provider keeps every payment PENDING and
+// /pay honestly reports that nothing is being collected.
+//
+// Refunds: staff request (refunds:request) or auto-request on
+// cancellation of a PAID booking → approve (refunds:approve) executes
+// through the provider → PROCESSED/FAILED (Paystack may settle
+// asynchronously; the refund webhook completes a PENDING execution).
+//
+// Finance views (finance:read / payments:read) are computed from the
+// Payment/Refund/Expense rows at request time — no stored aggregates,
+// no hardcoded figures (spec §12 rule 2).
+// ---------------------------------------------------------------------------
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function paymentStateJson(booking: any, payment: any, extra?: Record<string, unknown>) {
+  return {
+    reference: booking.reference,
+    bookingStatus: booking.status,
+    payment: payment
+      ? {
+          id: payment.id,
+          status: payment.status,
+          provider: payment.provider,
+          providerReference: payment.providerReference ?? null,
+          amount: money(payment.amount),
+          currency: payment.currency,
+          collected: payment.status === "PAID",
+          paidAt: payment.paidAt ? payment.paidAt.toISOString() : null,
+        }
+      : null,
+    ...(extra ?? {}),
+  };
+}
+
+// The booking's current (newest) payment row, or null.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function newestPayment(bookingId: string): Promise<any> {
+  return prisma.payment.findFirst({ where: { bookingId }, orderBy: { createdAt: "desc" } });
+}
+
+// Start (or resume) payment for a booking. Access follows the other
+// booking-scoped endpoints: the reference is the credential.
+app.post("/api/bookings/:reference/pay", optionalAuth, async (req: Request, res: Response) => {
+  const booking = await prisma.booking.findUnique({
+    where: { reference: req.params.reference },
+    include: bookingInclude,
+  });
+  if (!booking) return error(res, 404, "BOOKING_NOT_FOUND", "No booking exists with that reference.");
+  if (booking.status === "CANCELLED") {
+    return error(res, 409, "PAYMENT_NOT_AVAILABLE", "A cancelled booking cannot be paid.");
+  }
+  let payment = await newestPayment(booking.id);
+  if (!payment) return error(res, 409, "PAYMENT_NOT_AVAILABLE", "This booking has no payment record.");
+  if (payment.status === "PAID") {
+    return res.json(paymentStateJson(booking, payment, { note: "This booking is already paid." }));
+  }
+  if (payment.status === "FAILED") {
+    // A failed transaction's reference is spent at the gateway; a
+    // retry is a NEW payment row for the same booking total (the
+    // booking's current payment is always its newest row).
+    payment = await prisma.payment.create({
+      data: {
+        bookingId: booking.id,
+        amount: booking.totalAmount,
+        currency: booking.currency,
+        status: "PENDING",
+        provider: activeProvider().name,
+      },
+    });
+  }
+  if (payment.status !== "PENDING") {
+    return error(res, 409, "PAYMENT_NOT_AVAILABLE", `A ${payment.status.toLowerCase()} payment cannot be paid again.`);
+  }
+
+  // An initialized transaction continues with its own provider; a
+  // not-yet-initialized one uses the currently active provider (so a
+  // booking made under the stub can be paid once a gateway is
+  // configured — the row adopts the active provider at initialize).
+  const provider = payment.providerReference ? providerForPayment(payment) : activeProvider();
+  if (provider.name === "STUB") {
+    return res.json(
+      paymentStateJson(booking, payment, {
+        authorizationUrl: null,
+        note: "Payments are not being collected: no payment gateway is configured, so this payment stays pending and no money is taken. Configure PAYSTACK_SECRET_KEY to enable Paystack checkout.",
+      }),
+    );
+  }
+  if (!provider.isConfigured()) {
+    return error(res, 503, "PAYMENT_PROVIDER_NOT_CONFIGURED", "The payment provider is not configured on the server.");
+  }
+  const reference = payment.providerReference ?? providerReferenceFor(payment.id);
+  try {
+    const init = await provider.initialize({
+      paymentId: payment.id,
+      bookingReference: booking.reference,
+      amount: Number(payment.amount),
+      currency: payment.currency,
+      email: booking.user.email,
+      reference,
+    });
+    const updated = await prisma.payment.update({
+      where: { id: payment.id },
+      data: { provider: provider.name, providerReference: init.providerReference ?? reference },
+    });
+    return res.json(
+      paymentStateJson(booking, updated, {
+        authorizationUrl: init.authorizationUrl,
+        note: "Complete payment on the provider's hosted checkout page. The booking is marked paid only after the provider confirms it (webhook or verification) — never on return from checkout alone.",
+      }),
+    );
+  } catch (e) {
+    if (e instanceof ProviderNotConfiguredError) {
+      return error(res, 503, "PAYMENT_PROVIDER_NOT_CONFIGURED", e.message);
+    }
+    return error(res, 502, "PAYMENT_PROVIDER_ERROR", e instanceof Error ? e.message : "The payment provider could not initialize the transaction.");
+  }
+});
+
+// Server-side verification: ask the provider what actually happened
+// to this transaction and apply the answer. This is the return-from-
+// checkout path — the client's word is never taken.
+app.post("/api/bookings/:reference/pay/verify", optionalAuth, async (req: Request, res: Response) => {
+  const booking = await prisma.booking.findUnique({
+    where: { reference: req.params.reference },
+    include: bookingInclude,
+  });
+  if (!booking) return error(res, 404, "BOOKING_NOT_FOUND", "No booking exists with that reference.");
+  const payment = await newestPayment(booking.id);
+  if (!payment) return error(res, 409, "PAYMENT_NOT_AVAILABLE", "This booking has no payment record.");
+  if (payment.status === "PAID") {
+    return res.json(paymentStateJson(booking, payment, { applied: false, duplicate: true, note: "This booking is already paid." }));
+  }
+  const provider = providerForPayment(payment);
+  if (provider.name === "STUB" || !payment.providerReference) {
+    return res.json(
+      paymentStateJson(booking, payment, {
+        applied: false,
+        note: "Nothing to verify: no gateway transaction exists for this payment (the stub provider collects no money).",
+      }),
+    );
+  }
+  if (!provider.isConfigured()) {
+    return error(res, 503, "PAYMENT_PROVIDER_NOT_CONFIGURED", "The payment provider is not configured on the server.");
+  }
+  try {
+    const verified = await provider.verify(payment.providerReference);
+    const result = await applyVerifiedPayment(payment, verified, "verify");
+    const fresh = await newestPayment(booking.id);
+    if (result.mismatch) {
+      return res.status(409).json({
+        error: {
+          code: "PAYMENT_AMOUNT_MISMATCH",
+          message: "The provider reported a different amount or currency than this booking's payment. Nothing was applied; finance has been notified via the audit log.",
+        },
+      });
+    }
+    return res.json(paymentStateJson(booking, fresh, { applied: result.applied, duplicate: result.duplicate ?? false }));
+  } catch (e) {
+    if (e instanceof ProviderNotConfiguredError) {
+      return error(res, 503, "PAYMENT_PROVIDER_NOT_CONFIGURED", e.message);
+    }
+    return error(res, 502, "PAYMENT_PROVIDER_ERROR", e instanceof Error ? e.message : "The payment provider could not verify the transaction.");
+  }
+});
+
+// Current payment state for a booking (no side effects).
+app.get("/api/bookings/:reference/payment", async (req: Request, res: Response) => {
+  const booking = await prisma.booking.findUnique({
+    where: { reference: req.params.reference },
+    include: bookingInclude,
+  });
+  if (!booking) return error(res, 404, "BOOKING_NOT_FOUND", "No booking exists with that reference.");
+  const payment = await newestPayment(booking.id);
+  return res.json(paymentStateJson(booking, payment));
+});
+
+// Paystack webhook. The raw-body parser for this path is registered
+// before express.json() at the top of this file. Signature first:
+// an unsigned or badly-signed event changes nothing. Responses are
+// 200 for every authentic event (applied or not) so the provider
+// does not retry events we have deliberately recorded as handled;
+// replays are safe because applyVerifiedPayment is idempotent.
+app.post("/api/payments/webhook/paystack", async (req: Request, res: Response) => {
+  const provider = providerForPayment({ provider: "PAYSTACK" });
+  const rawBody: Buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.from("");
+  const signature = req.header("x-paystack-signature");
+  if (!provider.verifyWebhookSignature(rawBody, signature)) {
+    return error(res, 401, "INVALID_WEBHOOK_SIGNATURE", "The webhook signature did not verify.");
+  }
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let event: any;
+  try {
+    event = JSON.parse(rawBody.toString("utf8"));
+  } catch {
+    return error(res, 400, "INVALID_WEBHOOK_BODY", "The webhook body was not valid JSON.");
+  }
+  const data = event?.data ?? {};
+
+  if (event?.event === "charge.success") {
+    const reference = typeof data.reference === "string" ? data.reference : null;
+    const payment = reference ? await prisma.payment.findUnique({ where: { providerReference: reference } }) : null;
+    if (!payment) {
+      await recordAudit({
+        actor: "system:payment-webhook",
+        action: "payments.webhook_unmatched",
+        entity: "Payment",
+        metadata: { reference, event: event.event },
+      });
+      return res.json({ received: true, applied: false, reason: "unknown reference" });
+    }
+    const result = await applyVerifiedPayment(
+      payment,
+      { outcome: "PAID", amount: roundMoney(Number(data.amount ?? 0) / 100), currency: String(data.currency ?? "") },
+      "webhook",
+    );
+    return res.json({ received: true, applied: result.applied, duplicate: result.duplicate ?? false, mismatch: result.mismatch ?? false });
+  }
+
+  if (event?.event === "refund.processed" || event?.event === "refund.failed") {
+    // Paystack refund events carry the refund object: its id is the
+    // reference we stored at execution time; fall back to the newest
+    // in-flight refund for the transaction reference.
+    const refundId = data?.id !== undefined ? String(data.id) : null;
+    const txReference = typeof data?.transaction === "string" ? data.transaction : typeof data?.reference === "string" ? data.reference : null;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const refund: any =
+      (refundId ? await prisma.refund.findFirst({ where: { providerReference: refundId } }) : null) ??
+      (txReference
+        ? await prisma.refund.findFirst({
+            where: { payment: { providerReference: txReference }, status: "APPROVED" },
+            orderBy: { createdAt: "desc" },
+          })
+        : null);
+    if (!refund) return res.json({ received: true, applied: false, reason: "unknown refund" });
+    if (refund.status === "PROCESSED" || refund.status === "FAILED") {
+      return res.json({ received: true, applied: false, duplicate: true });
+    }
+    if (event.event === "refund.processed") {
+      await prisma.refund.update({
+        where: { id: refund.id },
+        data: { status: "PROCESSED", processedAt: new Date() },
+      });
+      await refreshPaymentRefundState(refund.paymentId);
+      await recordAudit({
+        actor: "system:payment-webhook",
+        action: "refunds.processed",
+        entity: "Refund",
+        entityId: refund.id,
+        metadata: { paymentId: refund.paymentId },
+      });
+      return res.json({ received: true, applied: true });
+    }
+    await prisma.refund.update({ where: { id: refund.id }, data: { status: "FAILED" } });
+    await recordAudit({
+      actor: "system:payment-webhook",
+      action: "refunds.failed",
+      entity: "Refund",
+      entityId: refund.id,
+      metadata: { paymentId: refund.paymentId },
+    });
+    return res.json({ received: true, applied: true });
+  }
+
+  return res.json({ received: true, ignored: true });
+});
+
+// --- Refunds (admin) ---------------------------------------------------------
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function refundJson(r: any) {
+  return {
+    id: r.id,
+    paymentId: r.paymentId,
+    bookingId: r.bookingId,
+    bookingReference: r.booking?.reference ?? null,
+    amount: money(r.amount),
+    currency: r.currency,
+    reason: r.reason,
+    status: r.status,
+    requestedBy: r.requestedBy,
+    approvedBy: r.approvedBy ?? null,
+    providerReference: r.providerReference ?? null,
+    processedAt: r.processedAt ? r.processedAt.toISOString() : null,
+    createdAt: r.createdAt.toISOString(),
+    updatedAt: r.updatedAt.toISOString(),
+  };
+}
+
+const refundInclude = { booking: { select: { reference: true } } };
+
+app.get("/api/admin/refunds", requireAdminOrPermission("finance:read"), async (req: Request, res: Response) => {
+  const raw = Number(req.query.limit ?? 50);
+  const limit = Number.isInteger(raw) && raw > 0 ? Math.min(raw, 200) : 50;
+  const status = typeof req.query.status === "string" ? req.query.status : null;
+  const REFUND_STATUSES = ["REQUESTED", "APPROVED", "REJECTED", "PROCESSED", "FAILED"];
+  if (status && !REFUND_STATUSES.includes(status)) {
+    return error(res, 400, "VALIDATION_ERROR", `status must be one of: ${REFUND_STATUSES.join(", ")}.`);
+  }
+  const refunds = await prisma.refund.findMany({
+    where: { ...(status ? { status: status as RefundStatus } : {}) },
+    orderBy: { createdAt: "desc" },
+    take: limit,
+    include: refundInclude,
+  });
+  const { actor, actorRole } = auditActor(req);
+  await recordAudit({ actor, actorRole, action: "refunds.list", entity: "Refund", metadata: { count: refunds.length } });
+  return res.json({ refunds: refunds.map(refundJson) });
+});
+
+// Request a refund against a booking's current payment. Only a PAID
+// payment holds money that can go back — for anything else the honest
+// answer is that there is nothing to refund.
+app.post("/api/admin/refunds", requireAdminOrPermission("refunds:request"), async (req: Request, res: Response) => {
+  const { bookingReference, reason, amount } = req.body ?? {};
+  if (typeof bookingReference !== "string" || typeof reason !== "string" || reason.trim().length === 0) {
+    return error(res, 400, "VALIDATION_ERROR", "bookingReference and a non-empty reason are required.");
+  }
+  const booking = await prisma.booking.findUnique({ where: { reference: bookingReference } });
+  if (!booking) return error(res, 404, "BOOKING_NOT_FOUND", "No booking exists with that reference.");
+  const payment = await newestPayment(booking.id);
+  if (!payment || payment.status !== "PAID") {
+    return error(res, 409, "REFUND_NOT_AVAILABLE", "This booking has no collected payment to refund — no money was taken for it.");
+  }
+  const available = await refundableAmount(payment.id);
+  const requested = amount === undefined ? available : Number(amount);
+  if (!Number.isFinite(requested) || requested <= 0 || roundMoney(requested) > available) {
+    return error(res, 400, "VALIDATION_ERROR", `amount must be a positive number no greater than the refundable remainder (${money(available)} ${payment.currency}).`);
+  }
+  const { actor, actorRole } = auditActor(req);
+  const refund = await prisma.refund.create({
+    data: {
+      paymentId: payment.id,
+      bookingId: booking.id,
+      amount: roundMoney(requested),
+      currency: payment.currency,
+      reason: reason.trim(),
+      requestedBy: actor,
+    },
+    include: refundInclude,
+  });
+  await recordAudit({
+    actor, actorRole, action: "refunds.request", entity: "Refund", entityId: refund.id,
+    metadata: { bookingReference, amount: roundMoney(requested), currency: payment.currency },
+  });
+  return res.status(201).json({ refund: refundJson(refund) });
+});
+
+// Approve a requested refund and execute it through the provider.
+// Execution outcomes: PROCESSED (money on its way back / settled),
+// PENDING at the gateway (row stays APPROVED; the refund webhook
+// completes it), FAILED (gateway refused — row records it), or
+// NOT_REQUIRED (provider collected nothing — only reachable with
+// inconsistent hand-seeded data, since refunds require PAID).
+app.post("/api/admin/refunds/:id/approve", requireAdminOrPermission("refunds:approve"), async (req: Request, res: Response) => {
+  const refund = await prisma.refund.findUnique({ where: { id: req.params.id }, include: refundInclude });
+  if (!refund) return error(res, 404, "REFUND_NOT_FOUND", "No refund exists with that id.");
+  if (refund.status !== "REQUESTED") {
+    return error(res, 409, "REFUND_NOT_ACTIONABLE", `A ${refund.status.toLowerCase()} refund cannot be approved.`);
+  }
+  const payment = await prisma.payment.findUnique({ where: { id: refund.paymentId } });
+  if (!payment) return error(res, 409, "REFUND_NOT_AVAILABLE", "The refund's payment record no longer exists.");
+  const { actor, actorRole } = auditActor(req);
+  const provider = providerForPayment(payment);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let result: any;
+  try {
+    result = await provider.refund({
+      providerReference: payment.providerReference ?? "",
+      amount: Number(refund.amount),
+      currency: refund.currency,
+    });
+  } catch (e) {
+    if (e instanceof ProviderNotConfiguredError) {
+      return error(res, 503, "PAYMENT_PROVIDER_NOT_CONFIGURED", e.message);
+    }
+    await prisma.refund.update({ where: { id: refund.id }, data: { status: "FAILED", approvedBy: actor } });
+    await recordAudit({
+      actor, actorRole, action: "refunds.failed", entity: "Refund", entityId: refund.id,
+      metadata: { error: e instanceof Error ? e.message : "provider error" },
+    });
+    return error(res, 502, "PAYMENT_PROVIDER_ERROR", e instanceof Error ? e.message : "The payment provider could not execute the refund.");
+  }
+
+  if (result.outcome === "PROCESSED") {
+    const updated = await prisma.refund.update({
+      where: { id: refund.id },
+      data: { status: "PROCESSED", approvedBy: actor, providerReference: result.providerReference, processedAt: new Date() },
+      include: refundInclude,
+    });
+    await refreshPaymentRefundState(refund.paymentId);
+    await recordAudit({ actor, actorRole, action: "refunds.processed", entity: "Refund", entityId: refund.id, metadata: { amount: Number(refund.amount) } });
+    return res.json({ refund: refundJson(updated), execution: result });
+  }
+  if (result.outcome === "PENDING") {
+    const updated = await prisma.refund.update({
+      where: { id: refund.id },
+      data: { status: "APPROVED", approvedBy: actor, providerReference: result.providerReference },
+      include: refundInclude,
+    });
+    await recordAudit({ actor, actorRole, action: "refunds.approved", entity: "Refund", entityId: refund.id, metadata: { gatewayState: "pending", note: result.message } });
+    return res.json({ refund: refundJson(updated), execution: result });
+  }
+  // FAILED or NOT_REQUIRED at the gateway.
+  const updated = await prisma.refund.update({
+    where: { id: refund.id },
+    data: { status: "FAILED", approvedBy: actor },
+    include: refundInclude,
+  });
+  await recordAudit({ actor, actorRole, action: "refunds.failed", entity: "Refund", entityId: refund.id, metadata: { note: result.message } });
+  return res.json({ refund: refundJson(updated), execution: result });
+});
+
+app.post("/api/admin/refunds/:id/reject", requireAdminOrPermission("refunds:approve"), async (req: Request, res: Response) => {
+  const refund = await prisma.refund.findUnique({ where: { id: req.params.id }, include: refundInclude });
+  if (!refund) return error(res, 404, "REFUND_NOT_FOUND", "No refund exists with that id.");
+  if (refund.status !== "REQUESTED") {
+    return error(res, 409, "REFUND_NOT_ACTIONABLE", `A ${refund.status.toLowerCase()} refund cannot be rejected.`);
+  }
+  const { actor, actorRole } = auditActor(req);
+  const updated = await prisma.refund.update({
+    where: { id: refund.id },
+    data: { status: "REJECTED", approvedBy: actor },
+    include: refundInclude,
+  });
+  await recordAudit({ actor, actorRole, action: "refunds.reject", entity: "Refund", entityId: refund.id, metadata: {} });
+  return res.json({ refund: refundJson(updated) });
+});
+
+// --- Payments ledger + finance reports (admin) -------------------------------
+
+app.get("/api/admin/payments", requireAdminOrPermission("payments:read"), async (req: Request, res: Response) => {
+  const raw = Number(req.query.limit ?? 50);
+  const limit = Number.isInteger(raw) && raw > 0 ? Math.min(raw, 200) : 50;
+  const status = typeof req.query.status === "string" ? req.query.status : null;
+  const provider = typeof req.query.provider === "string" ? req.query.provider : null;
+  const PAYMENT_STATUSES = ["PENDING", "PAID", "FAILED", "REFUNDED", "CANCELLED"];
+  if (status && !PAYMENT_STATUSES.includes(status)) {
+    return error(res, 400, "VALIDATION_ERROR", `status must be one of: ${PAYMENT_STATUSES.join(", ")}.`);
+  }
+  const payments = await prisma.payment.findMany({
+    where: {
+      ...(status ? { status: status as PaymentStatus } : {}),
+      ...(provider ? { provider } : {}),
+    },
+    orderBy: { createdAt: "desc" },
+    take: limit,
+    include: {
+      booking: {
+        include: {
+          flight: { select: { flightNumber: true, origin: true, destination: true, departureAt: true } },
+          user: { select: { email: true, firstName: true, lastName: true } },
+        },
+      },
+    },
+  });
+  const { actor, actorRole } = auditActor(req);
+  await recordAudit({ actor, actorRole, action: "payments.list", entity: "Payment", metadata: { count: payments.length } });
+  return res.json({
+    payments: payments.map((p) => ({
+      id: p.id,
+      bookingReference: p.booking.reference,
+      passenger: { name: `${p.booking.user.firstName} ${p.booking.user.lastName}`, email: p.booking.user.email },
+      flight: {
+        flightNumber: p.booking.flight.flightNumber,
+        route: `${p.booking.flight.origin} → ${p.booking.flight.destination}`,
+        departureAt: p.booking.flight.departureAt.toISOString(),
+      },
+      amount: money(p.amount),
+      currency: p.currency,
+      status: p.status,
+      provider: p.provider,
+      providerReference: p.providerReference ?? null,
+      paidAt: p.paidAt ? p.paidAt.toISOString() : null,
+      createdAt: p.createdAt.toISOString(),
+      updatedAt: p.updatedAt.toISOString(),
+    })),
+  });
+});
+
+// Period parsing shared by the finance reports: ?from=YYYY-MM-DD and
+// ?to=YYYY-MM-DD (both optional; defaults: all time up to now).
+function financePeriod(req: Request): { from: Date | null; to: Date | null } | null {
+  const parse = (v: unknown): Date | null | undefined => {
+    if (v === undefined) return null;
+    if (typeof v !== "string") return undefined;
+    const d = new Date(v);
+    return Number.isNaN(d.getTime()) ? undefined : d;
+  };
+  const from = parse(req.query.from);
+  const toRaw = parse(req.query.to);
+  if (from === undefined || toRaw === undefined) return null;
+  // `to` is inclusive of its whole day when a bare date is given.
+  const to = toRaw && /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.to)) ? new Date(toRaw.getTime() + 24 * 60 * 60000 - 1) : toRaw;
+  return { from, to };
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function inPeriod(d: Date | null, period: { from: Date | null; to: Date | null }): boolean {
+  if (!d) return false;
+  if (period.from && d.getTime() < period.from.getTime()) return false;
+  if (period.to && d.getTime() > period.to.getTime()) return false;
+  return true;
+}
+
+app.get("/api/admin/finance/summary", requireAdminOrPermission("finance:read"), async (req: Request, res: Response) => {
+  const period = financePeriod(req);
+  if (!period) return error(res, 400, "VALIDATION_ERROR", "from/to must be valid dates (YYYY-MM-DD).");
+  const [paidPayments, processedRefunds, expenses, outstanding] = await Promise.all([
+    prisma.payment.findMany({ where: { status: { in: ["PAID", "REFUNDED"] }, paidAt: { not: null } } }),
+    prisma.refund.findMany({ where: { status: "PROCESSED", processedAt: { not: null } } }),
+    prisma.expense.findMany(),
+    prisma.payment.findMany({
+      where: { status: "PENDING", booking: { status: { in: ["CONFIRMED", "CHECKED_IN"] } } },
+    }),
+  ]);
+  interface Bucket { collectedRevenue: number; refundsProcessed: number; expenses: number; outstandingCount: number; outstandingAmount: number }
+  const buckets = new Map<string, Bucket>();
+  const bucket = (currency: string): Bucket => {
+    const b = buckets.get(currency) ?? { collectedRevenue: 0, refundsProcessed: 0, expenses: 0, outstandingCount: 0, outstandingAmount: 0 };
+    buckets.set(currency, b);
+    return b;
+  };
+  for (const p of paidPayments) if (inPeriod(p.paidAt, period)) bucket(p.currency).collectedRevenue += Number(p.amount);
+  for (const r of processedRefunds) if (inPeriod(r.processedAt, period)) bucket(r.currency).refundsProcessed += Number(r.amount);
+  for (const e of expenses) if (inPeriod(e.date, period)) bucket(e.currency).expenses += Number(e.amount);
+  // Outstanding is a snapshot of what is owed right now, not a period
+  // figure: unpaid payments on live bookings.
+  for (const p of outstanding) {
+    const b = bucket(p.currency);
+    b.outstandingCount += 1;
+    b.outstandingAmount += Number(p.amount);
+  }
+  const currencies: Record<string, unknown> = {};
+  for (const [currency, b] of buckets) {
+    currencies[currency] = {
+      collectedRevenue: money(roundMoney(b.collectedRevenue)),
+      refundsProcessed: money(roundMoney(b.refundsProcessed)),
+      expenses: money(roundMoney(b.expenses)),
+      net: money(roundMoney(b.collectedRevenue - b.refundsProcessed - b.expenses)),
+      outstanding: { count: b.outstandingCount, amount: money(roundMoney(b.outstandingAmount)) },
+    };
+  }
+  const { actor, actorRole } = auditActor(req);
+  await recordAudit({ actor, actorRole, action: "finance.summary", entity: "Payment", metadata: {} });
+  return res.json({
+    period: { from: period.from ? period.from.toISOString() : null, to: period.to ? period.to.toISOString() : null },
+    currencies,
+    provider: { active: activeProvider().name, paystackConfigured: paystackConfigured() },
+  });
+});
+
+app.get("/api/admin/finance/revenue", requireAdminOrPermission("finance:read"), async (req: Request, res: Response) => {
+  const period = financePeriod(req);
+  if (!period) return error(res, 400, "VALIDATION_ERROR", "from/to must be valid dates (YYYY-MM-DD).");
+  const groupBy = typeof req.query.groupBy === "string" ? req.query.groupBy : "route";
+  if (!["route", "flight", "day", "month"].includes(groupBy)) {
+    return error(res, 400, "VALIDATION_ERROR", "groupBy must be one of: route, flight, day, month.");
+  }
+  const payments = await prisma.payment.findMany({
+    where: { status: { in: ["PAID", "REFUNDED"] }, paidAt: { not: null } },
+    include: { booking: { include: { flight: { select: { flightNumber: true, origin: true, destination: true } } } } },
+    orderBy: { paidAt: "asc" },
+  });
+  interface Row { key: string; label: string; currency: string; payments: number; amount: number }
+  const rows = new Map<string, Row>();
+  for (const p of payments) {
+    if (!inPeriod(p.paidAt, period)) continue;
+    const f = p.booking.flight;
+    const paid = p.paidAt as Date;
+    const { key, label } =
+      groupBy === "route"
+        ? { key: `${f.origin}-${f.destination}`, label: `${f.origin} → ${f.destination}` }
+        : groupBy === "flight"
+          ? { key: f.flightNumber, label: `${f.flightNumber} (${f.origin} → ${f.destination})` }
+          : groupBy === "day"
+            ? { key: paid.toISOString().slice(0, 10), label: paid.toISOString().slice(0, 10) }
+            : { key: paid.toISOString().slice(0, 7), label: paid.toISOString().slice(0, 7) };
+    const mapKey = `${p.currency}|${key}`;
+    const row = rows.get(mapKey) ?? { key, label, currency: p.currency, payments: 0, amount: 0 };
+    row.payments += 1;
+    row.amount += Number(p.amount);
+    rows.set(mapKey, row);
+  }
+  const out = [...rows.values()]
+    .sort((a, b) => (groupBy === "day" || groupBy === "month" ? a.key.localeCompare(b.key) : b.amount - a.amount))
+    .map((r) => ({ ...r, amount: money(roundMoney(r.amount)) }));
+  return res.json({ groupBy, period: { from: period.from ? period.from.toISOString() : null, to: period.to ? period.to.toISOString() : null }, rows: out });
+});
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function expenseJson(e: any) {
+  return {
+    id: e.id,
+    date: e.date.toISOString(),
+    category: e.category,
+    amount: money(e.amount),
+    currency: e.currency,
+    note: e.note ?? null,
+    createdBy: e.createdBy,
+    createdAt: e.createdAt.toISOString(),
+  };
+}
+
+app.get("/api/admin/finance/expenses", requireAdminOrPermission("finance:read"), async (req: Request, res: Response) => {
+  const raw = Number(req.query.limit ?? 50);
+  const limit = Number.isInteger(raw) && raw > 0 ? Math.min(raw, 200) : 50;
+  const expenses = await prisma.expense.findMany({ orderBy: { date: "desc" }, take: limit });
+  return res.json({ expenses: expenses.map(expenseJson) });
+});
+
+// Expense creation is gated by finance:read — the Module J permission
+// atom set has no separate finance:write (roadmap §4.1), and the
+// roles holding finance:read are exactly the finance staff.
+app.post("/api/admin/finance/expenses", requireAdminOrPermission("finance:read"), async (req: Request, res: Response) => {
+  const { date, category, amount, currency, note } = req.body ?? {};
+  const parsedDate = date === undefined ? new Date() : new Date(date);
+  if (
+    typeof category !== "string" || category.trim().length === 0 ||
+    typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0 ||
+    Number.isNaN(parsedDate.getTime()) ||
+    (currency !== undefined && typeof currency !== "string") ||
+    (note !== undefined && note !== null && typeof note !== "string")
+  ) {
+    return error(res, 400, "VALIDATION_ERROR", "category (non-empty), a positive numeric amount and a valid date are required.");
+  }
+  const { actor, actorRole } = auditActor(req);
+  const expense = await prisma.expense.create({
+    data: {
+      date: parsedDate,
+      category: category.trim().toUpperCase(),
+      amount: roundMoney(amount),
+      currency: (currency ?? "NGN").toUpperCase(),
+      note: note ?? null,
+      createdBy: actor,
+    },
+  });
+  await recordAudit({
+    actor, actorRole, action: "finance.expense.create", entity: "Expense", entityId: expense.id,
+    metadata: { category: expense.category, amount: Number(expense.amount), currency: expense.currency },
+  });
+  return res.status(201).json({ expense: expenseJson(expense) });
 });
 
 // Staff boarding validation (Module F): a gate agent scans the QR
@@ -1952,7 +2666,9 @@ async function validateFlightInput(req: Request, res: Response, existing: any) {
     destination: body.destination !== undefined ? normalizeAirportCode(body.destination) : existing?.destination,
     departureAt: body.departureAt !== undefined ? body.departureAt : existing?.departureAt?.toISOString(),
     arrivalAt: body.arrivalAt !== undefined ? body.arrivalAt : existing?.arrivalAt?.toISOString(),
-    price: body.price !== undefined ? body.price : existing?.price,
+    // Stored prices are Decimal on PostgreSQL; normalise to a JS
+    // number so the typeof validation below sees one shape.
+    price: body.price !== undefined ? body.price : existing ? Number(existing.price) : undefined,
     currency: body.currency !== undefined ? body.currency : existing?.currency ?? "NGN",
     totalSeats: body.totalSeats !== undefined ? body.totalSeats : existing?.totalSeats,
     aircraftId: body.aircraftId !== undefined ? body.aircraftId : existing?.aircraftId ?? null,

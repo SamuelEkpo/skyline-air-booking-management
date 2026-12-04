@@ -264,7 +264,7 @@ async function main() {
   ];
   let companionSeq = 0;
 
-  const samples: { flight: ReturnType<typeof pick>; user: number; seats: number; status: string; ref: string; fareClass?: string }[] = [
+  const samples: { flight: ReturnType<typeof pick>; user: number; seats: number; status: "CONFIRMED" | "CANCELLED" | "PENDING"; ref: string; fareClass?: "ECONOMY" | "PREMIUM_ECONOMY" | "BUSINESS" | "FIRST" }[] = [
     { flight: pick("LOS", "ABV", 7, 6), user: 0, seats: 2, status: "CONFIRMED", ref: "SKY-DEMO01" },
     { flight: pick("LOS", "ABV", 7, 10), user: 1, seats: 1, status: "CONFIRMED", ref: "SKY-DEMO02" },
     { flight: pick("LOS", "ABV", 3, 13), user: 2, seats: 3, status: "CONFIRMED", ref: "SKY-DEMO03" },
@@ -279,7 +279,7 @@ async function main() {
 
   for (const s of samples) {
     const fareClass = s.fareClass ?? "ECONOMY";
-    const adultFare = Math.round(s.flight.price * (CLASS_MULTIPLIER[fareClass] ?? 1) * 100) / 100;
+    const adultFare = Math.round(Number(s.flight.price) * (CLASS_MULTIPLIER[fareClass] ?? 1) * 100) / 100;
     const booking = await prisma.booking.create({
       data: {
         reference: s.ref,

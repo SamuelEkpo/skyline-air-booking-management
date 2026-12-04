@@ -244,6 +244,7 @@ export type Booking = {
   payment: {
     status: string;
     provider: string;
+    providerReference?: string | null;
     amount: string;
     currency: string;
     collected: boolean;
@@ -423,6 +424,74 @@ export type AuditLog = {
   entityId: string | null;
   metadata: Record<string, unknown> | null;
   createdAt: string;
+};
+
+// Phase 6 (Module J): finance types from the /api/admin/finance,
+// /api/admin/payments and /api/admin/refunds endpoints. Amounts are
+// decimal strings, formatted with formatMoney at render time.
+export type LedgerPayment = {
+  id: string;
+  bookingReference: string;
+  passenger: { name: string; email: string };
+  flight: { flightNumber: string; route: string; departureAt: string };
+  amount: string;
+  currency: string;
+  status: "PENDING" | "PAID" | "FAILED" | "REFUNDED" | "CANCELLED";
+  provider: string | null;
+  providerReference: string | null;
+  paidAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type Refund = {
+  id: string;
+  paymentId: string;
+  bookingId: string;
+  bookingReference: string | null;
+  amount: string;
+  currency: string;
+  reason: string;
+  status: "REQUESTED" | "APPROVED" | "REJECTED" | "PROCESSED" | "FAILED";
+  requestedBy: string;
+  approvedBy: string | null;
+  providerReference: string | null;
+  processedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type Expense = {
+  id: string;
+  date: string;
+  category: string;
+  amount: string;
+  currency: string;
+  note: string | null;
+  createdBy: string;
+  createdAt: string;
+};
+
+export type FinanceCurrencySummary = {
+  collectedRevenue: string;
+  refundsProcessed: string;
+  expenses: string;
+  net: string;
+  outstanding: { count: number; amount: string };
+};
+
+export type FinanceSummary = {
+  period: { from: string | null; to: string | null };
+  currencies: Record<string, FinanceCurrencySummary>;
+  provider: { active: string; paystackConfigured: boolean };
+};
+
+export type RevenueRow = {
+  key: string;
+  label: string;
+  currency: string;
+  payments: number;
+  amount: string;
 };
 
 // Fallback airport directory (mirrors GET /api/airports) so the search

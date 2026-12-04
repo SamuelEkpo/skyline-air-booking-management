@@ -9,11 +9,10 @@
 // VALIDITY (spec Module E: "Tickets valid only after payment +
 // confirmation conditions are satisfied"): a ticket reports
 // validForTravel=true only when its booking is CONFIRMED/CHECKED_IN
-// *and* the booking's payment is PAID. Payments are the Phase 6 stub
-// in this build (status PENDING, collected always false), so every
-// ticket issued today honestly reports validForTravel=false with the
-// stub state shown — the ticket exists and is downloadable, but it
-// does not pretend the fare was paid.
+// *and* the booking's payment is PAID. Phase 6 makes PAID reachable —
+// but only through a verified provider event (src/payments.ts) — so a
+// ticket flips to valid exactly when real (or sandbox-verified) money
+// lands, and honestly reports validForTravel=false until then.
 //
 // BoardingPass QR: the QR code encodes a signed token (HS256, the
 // app's JWT secret) carrying the ticket number, booking reference and
@@ -188,15 +187,14 @@ export function ticketJson(ticket: any, booking: any, money: MoneyFn) {
       arrivalAt: booking.flight.arrivalAt.toISOString(),
     },
     payment,
-    // Spec Module E validity rule, evaluated honestly: with the
-    // Phase 6 payment stub nothing is ever PAID, so this is false and
-    // the note says why, in the ticket itself.
+    // Spec Module E validity rule, evaluated honestly from the live
+    // payment state: unpaid tickets say so, in the ticket itself.
     validForTravel,
     validityNote: validForTravel
       ? "Paid and confirmed — valid for travel."
       : ticket.status === "VOID"
         ? "This ticket was voided when its booking was cancelled."
-        : "Not yet valid for travel: payment has not been collected (payments are a stub in this build — no money has been taken). The ticket becomes valid once payment is confirmed.",
+        : "Not yet valid for travel: payment has not been collected. The ticket becomes valid once payment is confirmed.",
   };
 }
 

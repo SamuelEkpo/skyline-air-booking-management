@@ -1,22 +1,160 @@
-// Skyline Air — Prisma schema (Phase 2, local development)
+// Skyline Air — Prisma schema (Phase 6: PostgreSQL)
 //
-// This is the Phase 1 design (docs/schema.prisma.draft) promoted to a real
-// schema, with TWO deliberate local-dev adaptations for SQLite, which Prisma's
-// SQLite connector does not support natively:
-//   1. Enums -> String fields with the same values/defaults
-//      (UserRole, FlightStatus, BookingStatus, PaymentStatus in the design).
-//   2. Decimal money -> Float (price, totalAmount, amount).
-// Production target per README is PostgreSQL: when DATABASE_URL points at
-// Postgres, restore the design schema (enums + Decimal) from
-// docs/schema.prisma.draft. See docs/BUILD_NOTES.md.
+// Phase 6 migration gate (roadmap §1/§5): this schema restores the
+// Phase 1 design (docs/schema.prisma.draft) on PostgreSQL, updated for
+// everything added in Phases 2–5:
+//   - provider postgresql; DATABASE_URL selects the database
+//     (see docs/BUILD_NOTES.md Phase 6 for the rollback note).
+//   - Real enums for every closed status/value set (UserRole,
+//     FlightStatus, BookingStatus, PaymentStatus, ...). The value sets
+//     are the ones the code has always validated against (src/rbac.ts,
+//     src/operations.ts, src/reservations.ts, src/employees.ts).
+//   - Money is Decimal(10,2) — never Float — on Flight.price,
+//     Booking.totalAmount, BookingPassenger.fareAmount,
+//     Ticket.fareAmount, Payment.amount, Refund.amount, Expense.amount.
+//   - Versioned migrations (prisma/migrations) replace `db push`.
+// Application code is unchanged in behaviour: the API layer formats
+// money as strings and compares statuses as strings, which is what
+// made this switch cheap (docs/BUILD_NOTES.md).
 
 generator client {
   provider = "prisma-client-js"
 }
 
 datasource db {
-  provider = "sqlite"
+  provider = "postgresql"
   url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Enums (design draft + Phases 2–5 value sets)
+// ---------------------------------------------------------------------------
+
+// The 15 spec roles (src/rbac.ts ROLES) plus ADMIN, the Phase 3 legacy
+// alias for ADMINISTRATOR kept so existing records/tokens resolve
+// exactly as before (canonicalRole in src/rbac.ts).
+enum UserRole {
+  SUPER_ADMINISTRATOR
+  ADMINISTRATOR
+  OPERATIONS_MANAGER
+  FLIGHT_OPERATIONS_OFFICER
+  AIRPORT_MANAGER
+  CHECK_IN_OFFICER
+  BOARDING_OFFICER
+  FLEET_MANAGER
+  MAINTENANCE_PERSONNEL
+  HR_MANAGER
+  FINANCE_MANAGER
+  CUSTOMER_SERVICE_REPRESENTATIVE
+  PILOT
+  CABIN_CREW
+  PASSENGER
+  ADMIN // legacy alias of ADMINISTRATOR (Phase 3 interim role)
+}
+
+// The spec's eight flight statuses (src/operations.ts FLIGHT_STATUSES).
+enum FlightStatus {
+  SCHEDULED
+  BOARDING
+  DEPARTED
+  IN_TRANSIT
+  LANDED
+  COMPLETED
+  DELAYED
+  CANCELLED
+}
+
+enum BookingStatus {
+  PENDING
+  CONFIRMED
+  CANCELLED
+  CHECKED_IN
+}
+
+// CANCELLED covers a payment voided by a booking cancellation before
+// any money moved (the stub-era behaviour, kept for real PENDING
+// payments too: an initialized-but-unpaid payment on a cancelled
+// booking is cancelled, never "refunded" — no money was taken).
+enum PaymentStatus {
+  PENDING
+  PAID
+  FAILED
+  REFUNDED
+  CANCELLED
+}
+
+enum TicketStatus {
+  ISSUED
+  VOID
+}
+
+enum EmployeeStatus {
+  ACTIVE
+  ON_LEAVE
+  SUSPENDED
+  TERMINATED
+}
+
+// The nine staff categories named in spec Module I (src/employees.ts).
+enum EmployeeCategory {
+  PILOT
+  CABIN_CREW
+  GROUND_OPERATIONS
+  CUSTOMER_SERVICE
+  FLIGHT_OPERATIONS
+  FINANCE
+  HUMAN_RESOURCES
+  ADMINISTRATION
+  MAINTENANCE
+}
+
+// The spec Module G six aircraft statuses (src/operations.ts).
+enum AircraftStatus {
+  AVAILABLE
+  ASSIGNED
+  IN_SERVICE
+  UNDER_MAINTENANCE
+  GROUNDED
+  RETIRED
+}
+
+enum MaintenanceKind {
+  SCHEDULED
+  INSPECTION
+  REPAIR
+}
+
+enum CrewRoleOnFlight {
+  CAPTAIN
+  FIRST_OFFICER
+  CABIN_CREW
+  LEAD_CABIN_CREW
+}
+
+enum PassengerType {
+  ADULT
+  CHILD
+  INFANT
+}
+
+enum FareClass {
+  ECONOMY
+  PREMIUM_ECONOMY
+  BUSINESS
+  FIRST
+}
+
+// Refund workflow (Phase 6, roadmap §5 Phase 6 item 4):
+// REQUESTED → APPROVED → PROCESSED (gateway confirmed the money went
+// back) or FAILED (gateway rejected/errored); REQUESTED → REJECTED.
+// APPROVED is transient in this build: approval executes the gateway
+// refund immediately, so a row rests at PROCESSED or FAILED.
+enum RefundStatus {
+  REQUESTED
+  APPROVED
+  REJECTED
+  PROCESSED
+  FAILED
 }
 
 model User {
@@ -29,7 +167,7 @@ model User {
   // guest/passenger records created implicitly by the booking flow —
   // such a record can later be "claimed" by registering with its email.
   passwordHash String?
-  role      String   @default("PASSENGER") // 15 spec roles as code (src/rbac.ts); legacy "ADMIN" is an alias for ADMINISTRATOR there
+  role      UserRole @default(PASSENGER)
 
   bookings Booking[]
   employee Employee?
@@ -49,8 +187,8 @@ model Employee {
   employeeId String @unique // public staff identifier, e.g. EMP-7K2QX9
   department String
   position   String
-  category   String // one of EMPLOYEE_CATEGORIES (src/employees.ts) — the nine spec Module I categories
-  status     String @default("ACTIVE") // ACTIVE | ON_LEAVE | SUSPENDED | TERMINATED
+  category   EmployeeCategory // one of EMPLOYEE_CATEGORIES (src/employees.ts) — the nine spec Module I categories
+  status     EmployeeStatus @default(ACTIVE)
 
   user User @relation(fields: [userId], references: [id])
 
@@ -121,7 +259,7 @@ model Aircraft {
   category     String // e.g. NARROW_BODY | WIDE_BODY | REGIONAL
   totalSeats   Int
   cabinConfig  String? // free-text layout summary, e.g. "C16 Y150"
-  status       String @default("AVAILABLE") // AVAILABLE | ASSIGNED | IN_SERVICE | UNDER_MAINTENANCE | GROUNDED | RETIRED
+  status       AircraftStatus @default(AVAILABLE)
 
   flights     Flight[]
   maintenance AircraftMaintenanceRecord[]
@@ -140,7 +278,7 @@ model AircraftMaintenanceRecord {
   id         String    @id @default(uuid())
   aircraftId String
   title      String
-  kind       String // e.g. SCHEDULED | INSPECTION | REPAIR
+  kind       MaintenanceKind // SCHEDULED | INSPECTION | REPAIR
   dueAt      DateTime
   completedAt DateTime?
   notes      String?
@@ -162,7 +300,7 @@ model CrewAssignment {
   id         String @id @default(uuid())
   flightId   String
   employeeId String
-  roleOnFlight String // CAPTAIN | FIRST_OFFICER | CABIN_CREW | LEAD_CABIN_CREW
+  roleOnFlight CrewRoleOnFlight // CAPTAIN | FIRST_OFFICER | CABIN_CREW | LEAD_CABIN_CREW
 
   flight   Flight   @relation(fields: [flightId], references: [id])
   employee Employee @relation(fields: [employeeId], references: [id])
@@ -183,11 +321,11 @@ model Flight {
   destination    String
   departureAt    DateTime
   arrivalAt      DateTime
-  price          Float // design: Decimal(10,2) on PostgreSQL
+  price          Decimal  @db.Decimal(10, 2)
   currency       String
   totalSeats     Int
   availableSeats Int
-  status         String   @default("SCHEDULED") // spec's eight statuses (src/operations.ts FLIGHT_STATUSES)
+  status         FlightStatus @default(SCHEDULED)
   // Phase 3: optional links to the fleet registry and route catalogue.
   // Both nullable so seeded/legacy flights and the booking flow keep
   // working unchanged; the API's aircraft display falls back to the
@@ -216,14 +354,13 @@ model Booking {
   userId      String
   flightId    String
   seats       Int // seated travellers (adults + children); infants travel on a lap and hold no seat
-  totalAmount Float // design: Decimal(10,2) on PostgreSQL
+  totalAmount Decimal  @db.Decimal(10, 2)
   currency    String
-  status      String   @default("PENDING") // design enum BookingStatus: PENDING | CONFIRMED | CANCELLED | CHECKED_IN
+  status      BookingStatus @default(PENDING)
   // Phase 4: the cabin/fare class the whole booking was made in
   // (src/reservations.ts FARE_CLASSES). Class inventory is accounted
-  // from Booking rows (fareClass + seats), so legacy bookings made
-  // before Phase 4 — which default to ECONOMY — count correctly.
-  fareClass   String   @default("ECONOMY") // ECONOMY | PREMIUM_ECONOMY | BUSINESS | FIRST
+  // from Booking rows, so pre-Phase-4 bookings count correctly with no backfill.
+  fareClass   FareClass @default(ECONOMY)
   // Phase 3: online check-in. Seat label (e.g. "14A") assigned at check-in,
   // unique per flight among checked-in bookings; cleared on cancellation.
   // Phase 4: mirrors the lead traveller's booked seat when seats were
@@ -234,6 +371,7 @@ model Booking {
   user     User      @relation(fields: [userId], references: [id])
   flight   Flight    @relation(fields: [flightId], references: [id])
   payments Payment[]
+  refunds  Refund[]
   passengers BookingPassenger[]
   seatReservations SeatReservation[]
   tickets  Ticket[]
@@ -260,9 +398,9 @@ model BookingPassenger {
   bookingId  String
   firstName  String
   lastName   String
-  type       String // ADULT | CHILD | INFANT (src/reservations.ts PASSENGER_TYPES)
-  fareClass  String // the booking's fare class, copied for per-passenger ticketing (Phase 5)
-  fareAmount Float // design: Decimal(10,2) on PostgreSQL
+  type       PassengerType // ADULT | CHILD | INFANT (src/reservations.ts PASSENGER_TYPES)
+  fareClass  FareClass // the booking's fare class, copied for per-passenger ticketing (Phase 5)
+  fareAmount Decimal @db.Decimal(10, 2)
   seat       String? // seat label chosen at booking or assigned at check-in; null for infants and for travellers who have not picked/assigned a seat yet
 
   booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
@@ -286,17 +424,17 @@ model BookingPassenger {
 // flight — the fare snapshot is re-synced by the modification flow.
 // Status: ISSUED | VOID (voided when the booking is cancelled).
 // Validity: a ticket is only valid for travel once its booking is
-// confirmed AND the payment is PAID (spec Module E). Payments are the
-// Phase 6 stub in this build (never PAID), so issued tickets honestly
-// report validForTravel=false with the stub payment state — see
-// src/tickets.ts ticketJson.
+// confirmed AND the payment is PAID (spec Module E). Phase 6 makes
+// PAID reachable through a verified provider event (src/payments.ts);
+// until a payment is genuinely verified, tickets honestly report
+// validForTravel=false — see src/tickets.ts ticketJson.
 model Ticket {
   id                 String   @id @default(uuid())
   ticketNumber       String   @unique // TKT-XXXXXXXX (src/tickets.ts)
   bookingId          String
   bookingPassengerId String   @unique
-  status             String   @default("ISSUED") // ISSUED | VOID
-  fareAmount         Float // design: Decimal(10,2) on PostgreSQL — snapshot of BookingPassenger.fareAmount at issue/last modification
+  status             TicketStatus @default(ISSUED)
+  fareAmount         Decimal @db.Decimal(10, 2) // snapshot of BookingPassenger.fareAmount at issue/last modification
   currency           String
   issuedAt           DateTime @default(now())
   voidedAt           DateTime?
@@ -374,7 +512,7 @@ model AuditLog {
   action    String // e.g. "passengers.list", "audit.read"
   entity    String // e.g. "User", "AuditLog"
   entityId  String?
-  metadata  String? // JSON-encoded small object (SQLite has no Json type)
+  metadata  String? // JSON-encoded small object
 
   createdAt DateTime @default(now())
 
@@ -383,20 +521,84 @@ model AuditLog {
   @@index([createdAt])
 }
 
-// Modelled for later (README Phase 5) — NOT built in the MVP.
+// Payments (Phase 6: real provider layer, src/payments.ts).
+// A booking's current payment is its newest row. `provider` names the
+// PaymentProvider that owns the row ("STUB" or "PAYSTACK");
+// `providerReference` is the provider's transaction reference (null
+// for the stub, which never initializes a real transaction) and is
+// unique so webhook/verify lookups are unambiguous and replay-safe.
+// A payment reaches PAID only through a verified provider event
+// (webhook with a valid signature, or a server-side verify call) —
+// never from a client's claim.
 model Payment {
   id                String   @id @default(uuid())
   bookingId         String
-  amount            Float // design: Decimal(10,2) on PostgreSQL
+  amount            Decimal  @db.Decimal(10, 2)
   currency          String
-  status            String   @default("PENDING") // design enum PaymentStatus: PENDING | PAID | FAILED | REFUNDED
+  status            PaymentStatus @default(PENDING)
   provider          String?
-  providerReference String?
+  providerReference String?  @unique
+  paidAt            DateTime? // set when a verified provider event moves the payment to PAID; finance period reports key on it
 
   booking Booking @relation(fields: [bookingId], references: [id])
+  refunds Refund[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([bookingId])
+  @@index([status])
+}
+
+// Phase 6 — refunds (spec Module J, roadmap §3/§5): a refund is its
+// own record, not a status flip on Payment, because it carries an
+// amount (partial refunds exist), a reason, the requesting and
+// approving actors, the gateway's refund reference and a status
+// history (status + processedAt). Created either by staff request
+// (POST /api/admin/refunds) or automatically when a PAID booking is
+// cancelled (reason "Booking cancelled"). Executed through the same
+// PaymentProvider interface as payments; the stub provider can never
+// hold a PAID payment, so no refund can ever be owed on it.
+model Refund {
+  id                String   @id @default(uuid())
+  paymentId         String
+  bookingId         String
+  amount            Decimal  @db.Decimal(10, 2)
+  currency          String
+  reason            String
+  status            RefundStatus @default(REQUESTED)
+  requestedBy       String // actor id, or "admin-key" / "system:booking-cancelled"
+  approvedBy        String?
+  providerReference String? // the gateway's refund reference, once executed
+  processedAt       DateTime?
+
+  payment Payment @relation(fields: [paymentId], references: [id])
+  booking Booking @relation(fields: [bookingId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([paymentId])
+  @@index([bookingId])
+  @@index([status])
+}
+
+// Phase 6 — operating expenses (spec Module J, roadmap §3: "keep it
+// simple"). Finance records outflows here so the finance summary can
+// report a net position from real data. createdBy is the actor string
+// (same convention as AuditLog.actor).
+model Expense {
+  id        String   @id @default(uuid())
+  date      DateTime
+  category  String // e.g. FUEL, MAINTENANCE, STAFF, MARKETING, OTHER
+  amount    Decimal  @db.Decimal(10, 2)
+  currency  String   @default("NGN")
+  note      String?
+  createdBy String
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([date])
+  @@index([category])
 }

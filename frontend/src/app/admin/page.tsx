@@ -22,6 +22,7 @@ import {
   setAdminKey,
 } from "../../lib/api";
 import OpsSections from "./ops";
+import FinanceSection from "./finance";
 
 function statusBadge(status: string) {
   const cls =
@@ -338,7 +339,7 @@ export default function AdminPage() {
               {
                 label: "Booked value",
                 value: formatMoney(stats.totals.bookedRevenue, stats.totals.currency),
-                sub: "confirmed bookings (stub payments)",
+                sub: "confirmed bookings (not collected revenue — see Finance)",
               },
               {
                 label: "Network occupancy",
@@ -454,7 +455,12 @@ export default function AdminPage() {
       )}
 
       {stats && (
-        <OpsSections flights={flights} airports={airports} onChanged={() => void load()} />
+        <>
+          <OpsSections flights={flights} airports={airports} onChanged={() => void load()} />
+
+          {/* Phase 6: finance (Module J) — self-gating on finance:read. */}
+          <FinanceSection />
+        </>
       )}
 
       {bookings.length > 0 && (
