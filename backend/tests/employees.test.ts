@@ -14,6 +14,7 @@ import { ADMIN_API_KEY, hashPassword, issueToken, userJson } from "../src/auth";
 // admin key) may create or modify a Super Administrator account.
 
 beforeEach(async () => {
+  await prisma.refund.deleteMany(); // refunds reference payments (FK) — completion-pass cleanup fix
   await prisma.payment.deleteMany();
   await prisma.seatReservation.deleteMany();
   await prisma.bookingPassenger.deleteMany();
@@ -24,8 +25,15 @@ beforeEach(async () => {
 });
 
 // Other suites' beforeEach blocks delete users; leave no Employee rows
-// behind to trip their foreign keys.
+// behind to trip their foreign keys. Bookings left by other suites
+// reference users, so clear them (and their dependents) first —
+// the same order as this file's beforeEach.
 afterAll(async () => {
+  await prisma.refund.deleteMany();
+  await prisma.payment.deleteMany();
+  await prisma.seatReservation.deleteMany();
+  await prisma.bookingPassenger.deleteMany();
+  await prisma.booking.deleteMany();
   await prisma.employee.deleteMany();
   await prisma.auditLog.deleteMany();
   await prisma.user.deleteMany();

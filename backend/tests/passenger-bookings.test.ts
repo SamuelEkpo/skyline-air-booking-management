@@ -14,6 +14,7 @@ import { ADMIN_API_KEY, hashPassword, issueToken, userJson } from "../src/auth";
 // shape. An unknown passenger id is a 404, never an empty list.
 
 beforeEach(async () => {
+  await prisma.refund.deleteMany(); // refunds reference payments (FK) — completion-pass cleanup fix
   await prisma.payment.deleteMany();
   await prisma.seatReservation.deleteMany();
   await prisma.bookingPassenger.deleteMany();
@@ -25,6 +26,7 @@ beforeEach(async () => {
 });
 
 afterAll(async () => {
+  await prisma.refund.deleteMany(); // refunds reference payments (FK) — completion-pass cleanup fix
   await prisma.payment.deleteMany();
   await prisma.seatReservation.deleteMany();
   await prisma.bookingPassenger.deleteMany();

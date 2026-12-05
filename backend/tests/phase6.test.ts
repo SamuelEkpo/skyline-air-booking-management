@@ -274,7 +274,7 @@ describe("stub provider (default, no gateway configured)", () => {
     await book(flight.id);
     const summary = await admin(request(app).get("/api/admin/finance/summary"));
     expect(summary.status).toBe(200);
-    expect(summary.body.provider).toEqual({ active: "STUB", paystackConfigured: false });
+    expect(summary.body.provider).toEqual({ active: "STUB", flutterwaveConfigured: false, paystackConfigured: false });
     expect(summary.body.currencies.NGN.collectedRevenue).toBe("0.00");
     expect(summary.body.currencies.NGN.outstanding).toEqual({ count: 1, amount: "42000.00" });
   });
@@ -639,7 +639,7 @@ describe("finance views (Module J) and RBAC", () => {
       expect(summary.body.currencies.NGN.expenses).toBe("30000.25");
       expect(summary.body.currencies.NGN.net).toBe("99999.75");
       expect(summary.body.currencies.NGN.outstanding).toEqual({ count: 1, amount: "50000.00" });
-      expect(summary.body.provider).toEqual({ active: "PAYSTACK", paystackConfigured: true });
+      expect(summary.body.provider).toEqual({ active: "PAYSTACK", flutterwaveConfigured: false, paystackConfigured: true });
 
       // A passenger cannot create expenses or request refunds.
       expect(

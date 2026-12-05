@@ -79,6 +79,7 @@ import {
   refundableAmount,
   refreshPaymentRefundState,
   paystackConfigured,
+  flutterwaveConfigured,
   ProviderNotConfiguredError,
 } from "./payments";
 import {
@@ -1120,6 +1121,29 @@ function enforceCheckinWindow(booking: any, res: Response): boolean {
   return true;
 }
 
+// Spec Modules E/F payment gate (completion pass, 2026-12-05): a
+// ticket is valid for travel only once a verified provider payment
+// is PAID (the same rule tickets.ts applies for validForTravel), so
+// check-in — the act that issues boarding passes — requires the
+// booking's newest payment to be PAID. Booking, pricing and paying
+// later stay open to unpaid bookings; travel documents do not.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function bookingIsPaid(booking: any): boolean {
+  return booking?.payments?.[0]?.status === "PAID";
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function enforcePaidForCheckIn(booking: any, res: Response): boolean {
+  if (bookingIsPaid(booking)) return true;
+  error(
+    res,
+    402,
+    "PAYMENT_REQUIRED",
+    "Payment must be completed before check-in: this booking has not been paid for yet. Complete payment first, then check in.",
+  );
+  return false;
+}
+
 type PassengerCheckInOutcome =
   | { ok: true }
   | { ok: false; status: number; code: string; message: string };
@@ -1251,6 +1275,7 @@ app.post("/api/bookings/:reference/check-in", async (req: Request, res: Response
     return error(res, 409, "NOT_CHECKABLE", `A ${booking.status.toLowerCase()} booking cannot be checked in.`);
   }
   if (!enforceCheckinWindow(booking, res)) return;
+  if (!enforcePaidForCheckIn(booking, res)) return;
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const travellers: any[] = booking.passengers ?? [];
@@ -1312,6 +1337,7 @@ app.post("/api/bookings/:reference/passengers/:passengerId/check-in", optionalAu
     return error(res, 409, "ALREADY_CHECKED_IN", `${passenger.firstName} ${passenger.lastName} is already checked in.`);
   }
   if (!enforceCheckinWindow(booking, res)) return;
+  if (!enforcePaidForCheckIn(booking, res)) return;
 
   const outcome = await performPassengerCheckIn(booking, passenger);
   if (!outcome.ok) return error(res, outcome.status, outcome.code, outcome.message);
@@ -1339,6 +1365,10 @@ app.get("/api/bookings/:reference/passengers/:passengerId/boarding-pass", async 
   if (!passenger.boardingPass) {
     return error(res, 404, "NOT_CHECKED_IN", "This traveller has not checked in yet, so no boarding pass exists.");
   }
+  // A pass issued earlier does not survive the payment gate: if the
+  // booking's payment is not PAID (e.g. it was refunded after
+  // check-in), the pass is not valid for travel and is not served.
+  if (!enforcePaidForCheckIn(booking, res)) return;
   return res.json({
     boardingPass: {
       ...boardingPassJson(passenger.boardingPass, passenger.ticket, booking),
@@ -2346,7 +2376,7 @@ app.get("/api/admin/finance/summary", requireAdminOrPermission("finance:read"), 
   return res.json({
     period: { from: period.from ? period.from.toISOString() : null, to: period.to ? period.to.toISOString() : null },
     currencies,
-    provider: { active: activeProvider().name, paystackConfigured: paystackConfigured() },
+    provider: { active: activeProvider().name, flutterwaveConfigured: flutterwaveConfigured(), paystackConfigured: paystackConfigured() },
   });
 });
 
@@ -2543,6 +2573,10 @@ app.post("/api/admin/boarding/validate", requireAdminOrPermission("boarding:vali
   if (ticket.status === "VOID" || booking!.status === "CANCELLED") {
     await recordAudit({ actor, actorRole, action: "boarding.validate.rejected", entity: "Ticket", entityId: ticket.id, metadata: { ticketNumber: ticket.ticketNumber, reason: "TICKET_VOID" } });
     return error(res, 409, "TICKET_VOID", "This ticket was voided when its booking was cancelled. The passenger must not board.");
+  }
+  if (!bookingIsPaid(booking)) {
+    await recordAudit({ actor, actorRole, action: "boarding.validate.rejected", entity: "Ticket", entityId: ticket.id, metadata: { ticketNumber: ticket.ticketNumber, reason: "PAYMENT_REQUIRED" } });
+    return error(res, 409, "PAYMENT_REQUIRED", "This booking's payment has not been completed. The passenger must not board.");
   }
   if (pass.boardedAt) {
     await recordAudit({ actor, actorRole, action: "boarding.validate.rejected", entity: "BoardingPass", entityId: pass.id, metadata: { ticketNumber: ticket.ticketNumber, reason: "ALREADY_BOARDED", boardedAt: pass.boardedAt.toISOString() } });

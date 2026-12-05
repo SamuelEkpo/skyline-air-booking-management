@@ -40,6 +40,7 @@ beforeEach(async () => {
   await prisma.ticket.deleteMany();
   await prisma.seatReservation.deleteMany();
   await prisma.bookingPassenger.deleteMany();
+  await prisma.refund.deleteMany(); // refunds reference payments (FK) — completion-pass cleanup fix
   await prisma.payment.deleteMany();
   await prisma.booking.deleteMany();
   await prisma.auditLog.deleteMany();
@@ -85,6 +86,26 @@ async function book(flightId: string, passengers: any[], fareClass = "ECONOMY"):
     });
   expect(res.status).toBe(201);
   return res.body;
+}
+
+// Completion pass (2026-12-05): check-in and boarding-pass serving
+// are payment-gated — the booking's newest payment must be PAID.
+// Flip the payment row to simulate a verified provider payment
+// having landed (the real transition paths are covered in Phase 6).
+async function markPaid(reference: string) {
+  const booking = await prisma.booking.findUnique({ where: { reference } });
+  await prisma.payment.updateMany({
+    where: { bookingId: booking!.id },
+    data: { status: "PAID", paidAt: new Date() },
+  });
+}
+
+async function markRefunded(reference: string) {
+  const booking = await prisma.booking.findUnique({ where: { reference } });
+  await prisma.payment.updateMany({
+    where: { bookingId: booking!.id },
+    data: { status: "REFUNDED" },
+  });
 }
 
 let roleSeq = 0;
@@ -253,6 +274,7 @@ describe("per-passenger check-in & boarding passes (Module F)", () => {
   it("checks travellers in individually; the booking completes when every seated traveller holds a pass", async () => {
     const flight = await createFlight();
     const booking = await book(flight.id, [ADULT, CHILD]);
+    await markPaid(booking.reference);
     const [p1, p2] = booking.passengers;
 
     const first = await request(app).post(`/api/bookings/${booking.reference}/passengers/${p1.id}/check-in`);
@@ -284,6 +306,7 @@ describe("per-passenger check-in & boarding passes (Module F)", () => {
   it("keeps a seat selected at booking time on the boarding pass", async () => {
     const flight = await createFlight({ totalSeats: 60 });
     const booking = await book(flight.id, [{ ...ADULT, seat: "4B" }]);
+    await markPaid(booking.reference);
     const res = await request(app).post(
       `/api/bookings/${booking.reference}/passengers/${booking.passengers[0].id}/check-in`,
     );
@@ -294,6 +317,7 @@ describe("per-passenger check-in & boarding passes (Module F)", () => {
   it("issues a lap-infant boarding pass with no seat", async () => {
     const flight = await createFlight();
     const booking = await book(flight.id, [ADULT, INFANT]);
+    await markPaid(booking.reference);
     const infant = booking.passengers.find((p: any) => p.type === "INFANT");
     const res = await request(app).post(`/api/bookings/${booking.reference}/passengers/${infant.id}/check-in`);
     expect(res.status).toBe(201);
@@ -303,6 +327,7 @@ describe("per-passenger check-in & boarding passes (Module F)", () => {
   it("serves the boarding pass with a real QR image; 404 before check-in", async () => {
     const flight = await createFlight();
     const booking = await book(flight.id, [ADULT]);
+    await markPaid(booking.reference);
     const pid = booking.passengers[0].id;
 
     const early = await request(app).get(`/api/bookings/${booking.reference}/passengers/${pid}/boarding-pass`);
@@ -325,10 +350,86 @@ describe("per-passenger check-in & boarding passes (Module F)", () => {
   });
 });
 
+describe("check-in payment gate (completion pass, 2026-12-05)", () => {
+  it("refuses booking-level check-in for an unpaid booking with 402 PAYMENT_REQUIRED", async () => {
+    const flight = await createFlight();
+    const booking = await book(flight.id, [ADULT]);
+
+    const res = await request(app).post(`/api/bookings/${booking.reference}/check-in`);
+    expect(res.status).toBe(402);
+    expect(res.body.error.code).toBe("PAYMENT_REQUIRED");
+
+    // Nothing was checked in and no pass exists.
+    const after = await request(app).get(`/api/bookings/${booking.reference}`);
+    expect(after.body.status).toBe("CONFIRMED");
+    expect(after.body.boardingPasses ?? []).toHaveLength(0);
+  });
+
+  it("refuses per-passenger check-in for an unpaid booking with 402 PAYMENT_REQUIRED", async () => {
+    const flight = await createFlight();
+    const booking = await book(flight.id, [ADULT]);
+    const pid = booking.passengers[0].id;
+
+    const res = await request(app).post(`/api/bookings/${booking.reference}/passengers/${pid}/check-in`);
+    expect(res.status).toBe(402);
+    expect(res.body.error.code).toBe("PAYMENT_REQUIRED");
+
+    const pass = await request(app).get(`/api/bookings/${booking.reference}/passengers/${pid}/boarding-pass`);
+    expect(pass.status).toBe(404);
+    expect(pass.body.error.code).toBe("NOT_CHECKED_IN");
+  });
+
+  it("a paid booking still checks in and its boarding pass is served", async () => {
+    const flight = await createFlight();
+    const booking = await book(flight.id, [ADULT]);
+    await markPaid(booking.reference);
+    const pid = booking.passengers[0].id;
+
+    const ci = await request(app).post(`/api/bookings/${booking.reference}/check-in`);
+    expect(ci.status).toBe(200);
+    expect(ci.body.status).toBe("CHECKED_IN");
+
+    const pass = await request(app).get(`/api/bookings/${booking.reference}/passengers/${pid}/boarding-pass`);
+    expect(pass.status).toBe(200);
+    expect(pass.body.boardingPass.qrImage.startsWith("data:image/png;base64,")).toBe(true);
+  });
+
+  it("stops serving the boarding pass when the payment is no longer PAID (refunded after check-in)", async () => {
+    const flight = await createFlight();
+    const booking = await book(flight.id, [ADULT]);
+    await markPaid(booking.reference);
+    const pid = booking.passengers[0].id;
+    const ci = await request(app).post(`/api/bookings/${booking.reference}/passengers/${pid}/check-in`);
+    expect(ci.status).toBe(201);
+
+    await markRefunded(booking.reference);
+    const pass = await request(app).get(`/api/bookings/${booking.reference}/passengers/${pid}/boarding-pass`);
+    expect(pass.status).toBe(402);
+    expect(pass.body.error.code).toBe("PAYMENT_REQUIRED");
+  });
+
+  it("staff validation rejects a pass whose booking payment is no longer PAID", async () => {
+    const flight = await createFlight();
+    const booking = await book(flight.id, [ADULT]);
+    await markPaid(booking.reference);
+    const pid = booking.passengers[0].id;
+    const ci = await request(app).post(`/api/bookings/${booking.reference}/passengers/${pid}/check-in`);
+    expect(ci.status).toBe(201);
+
+    await markRefunded(booking.reference);
+    const res = await admin(request(app).post("/api/admin/boarding/validate")).send({
+      payload: ci.body.boardingPass.qrPayload,
+    });
+    expect(res.status).toBe(409);
+    expect(res.body.error.code).toBe("PAYMENT_REQUIRED");
+  });
+});
+
 describe("staff boarding validation", () => {
   async function checkedInPass() {
     const flight = await createFlight();
     const booking = await book(flight.id, [ADULT]);
+    await markPaid(booking.reference);
     const pid = booking.passengers[0].id;
     const ci = await request(app).post(`/api/bookings/${booking.reference}/passengers/${pid}/check-in`);
     expect(ci.status).toBe(201);
@@ -421,6 +522,7 @@ describe("staff boarding validation", () => {
     const b1 = await book(flight.id, [ADULT]);
     const b2 = await book(flight.id, [{ ...ADULT, firstName: "Bola" }]);
     for (const b of [b1, b2]) {
+      await markPaid(b.reference);
       await request(app).post(`/api/bookings/${b.reference}/passengers/${b.passengers[0].id}/check-in`);
     }
     const passRes = await request(app).get(

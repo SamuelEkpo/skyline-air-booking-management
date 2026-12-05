@@ -104,6 +104,7 @@ beforeEach(async () => {
   // Full shared-DB cleanup (same order as the other suites): the seed
   // creates bookings and an employee that FK-reference users, so
   // deleting users alone only works if another suite ran first.
+  await prisma.refund.deleteMany(); // refunds reference payments (FK) — completion-pass cleanup fix
   await prisma.payment.deleteMany();
   await prisma.seatReservation.deleteMany();
   await prisma.bookingPassenger.deleteMany();

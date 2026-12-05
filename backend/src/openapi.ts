@@ -328,42 +328,45 @@ export const ROUTES: RouteDoc[] = [
   },
   {
     method: "post", path: "/api/bookings/{reference}/check-in", tag: "Bookings",
-    summary: "Online check-in for every traveller on the booking who has not yet checked in (Phase 5): each receives a BoardingPass with a signed QR payload; travellers keep seats selected at booking and unseated travellers are assigned a seat inside their booked cabin class. Production window: opens 48h before departure, closes 60 minutes before (CHECK_IN_NOT_OPEN / CHECK_IN_CLOSED). The booking flips to CHECKED_IN when every seated traveller holds a pass.",
+    summary: "Online check-in for every traveller on the booking who has not yet checked in (Phase 5): each receives a BoardingPass with a signed QR payload; travellers keep seats selected at booking and unseated travellers are assigned a seat inside their booked cabin class. Production window: opens 48h before departure, closes 60 minutes before (CHECK_IN_NOT_OPEN / CHECK_IN_CLOSED). The booking flips to CHECKED_IN when every seated traveller holds a pass. Payment gate: the booking's payment must be PAID (verified provider payment) — unpaid bookings are refused with 402 PAYMENT_REQUIRED.",
     parameters: [{ name: "reference", in: "path", required: true, schema: { type: "string" } }],
     responses: {
       "200": json(ref("Booking")),
+      "402": errorResponse("Payment required: the booking has not been paid for yet (PAYMENT_REQUIRED)"),
       "404": errorResponse("Booking not found"),
       "409": errorResponse("Already checked in, not checkable, check-in window not open or closed, flight departed, or no seats"),
     },
   },
   {
     method: "post", path: "/api/bookings/{reference}/passengers/{passengerId}/check-in", tag: "Bookings",
-    summary: "Per-passenger check-in (Phase 5): one traveller checks in and receives their own boarding pass (with the signed QR payload). Same production window as booking check-in.",
+    summary: "Per-passenger check-in (Phase 5): one traveller checks in and receives their own boarding pass (with the signed QR payload). Same production window as booking check-in, and the same payment gate: the booking's payment must be PAID, otherwise 402 PAYMENT_REQUIRED.",
     parameters: [
       { name: "reference", in: "path", required: true, schema: { type: "string" } },
       { name: "passengerId", in: "path", required: true, schema: { type: "string" } },
     ],
     responses: {
       "201": json({ type: "object", properties: { boardingPass: ref("BoardingPass"), booking: ref("Booking") } }, "Created"),
+      "402": errorResponse("Payment required: the booking has not been paid for yet (PAYMENT_REQUIRED)"),
       "404": errorResponse("Booking or traveller not found"),
       "409": errorResponse("Already checked in for this traveller, not checkable, or check-in window not open or closed"),
     },
   },
   {
     method: "get", path: "/api/bookings/{reference}/passengers/{passengerId}/boarding-pass", tag: "Bookings",
-    summary: "One traveller's boarding pass, including qrImage — a data-URL rendering of the signed QR payload (a real, scannable QR code).",
+    summary: "One traveller's boarding pass, including qrImage — a data-URL rendering of the signed QR payload (a real, scannable QR code). Served only while the booking's payment is PAID; an unpaid (or since-refunded) booking is refused with 402 PAYMENT_REQUIRED.",
     parameters: [
       { name: "reference", in: "path", required: true, schema: { type: "string" } },
       { name: "passengerId", in: "path", required: true, schema: { type: "string" } },
     ],
     responses: {
       "200": json({ type: "object", properties: { boardingPass: { allOf: [ref("BoardingPass")], type: "object", properties: { qrImage: { type: "string", description: "data:image/png;base64 rendering of qrPayload" } } } } }),
+      "402": errorResponse("Payment required: the booking's payment is not PAID (PAYMENT_REQUIRED)"),
       "404": errorResponse("Booking or traveller not found, or the traveller has not checked in"),
     },
   },
   {
     method: "get", path: "/api/bookings/{reference}/tickets", tag: "Tickets",
-    summary: "All e-tickets for a booking (Phase 5, Module E): one per traveller, issued when the booking was confirmed. Ticket validity reflects the payment state — payments are a stub in this build, so validForTravel is false until a real payment is PAID (Phase 6).",
+    summary: "All e-tickets for a booking (Phase 5, Module E): one per traveller, issued when the booking was confirmed. Ticket validity reflects the payment state — validForTravel is true only once a verified provider payment is PAID.",
     parameters: [{ name: "reference", in: "path", required: true, schema: { type: "string" } }],
     responses: {
       "200": json({ type: "object", properties: { tickets: { type: "array", items: ref("Ticket") } } }),
@@ -442,7 +445,7 @@ export const ROUTES: RouteDoc[] = [
   },
   {
     method: "post", path: "/api/admin/boarding/validate", tag: "Boarding",
-    summary: "Staff boarding validation (permission boarding:validate; audit-logged): accepts the scanned QR payload (signature-verified) or ticketNumber + reference, marks the pass boarded exactly once, and rejects a second validation with 409 ALREADY_BOARDED. Void tickets are rejected with 409 TICKET_VOID.",
+    summary: "Staff boarding validation (permission boarding:validate; audit-logged): accepts the scanned QR payload (signature-verified) or ticketNumber + reference, marks the pass boarded exactly once, and rejects a second validation with 409 ALREADY_BOARDED. Void tickets are rejected with 409 TICKET_VOID, and a booking whose payment is not PAID with 409 PAYMENT_REQUIRED.",
     security: adminAccess,
     requestBody: body({
       type: "object",
@@ -458,7 +461,7 @@ export const ROUTES: RouteDoc[] = [
       "401": errorResponse("Admin key or authorized staff sign-in required"),
       "403": errorResponse("Permission denied"),
       "404": errorResponse("Ticket or boarding pass not found, or traveller not checked in"),
-      "409": errorResponse("Already boarded, or ticket void"),
+      "409": errorResponse("Already boarded, ticket void, or payment not completed (PAYMENT_REQUIRED)"),
     },
   },
   {
@@ -1825,7 +1828,7 @@ const schemas = {
     properties: {
       period: { type: "object", properties: { from: { type: "string", format: "date-time", nullable: true }, to: { type: "string", format: "date-time", nullable: true } } },
       currencies: { type: "object", additionalProperties: { type: "object" } },
-      provider: { type: "object", properties: { active: { type: "string" }, paystackConfigured: { type: "boolean" } } },
+      provider: { type: "object", properties: { active: { type: "string" }, flutterwaveConfigured: { type: "boolean" }, paystackConfigured: { type: "boolean" } } },
     },
   },
   Notification: {
@@ -2064,7 +2067,7 @@ export function buildOpenApiSpec() {
       title: "Skyline Air API",
       version: "0.8.0",
       description:
-        "Skyline Air booking and administration API. Phase 6: payments run through a provider layer — Paystack when PAYSTACK_SECRET_KEY is configured, otherwise an honest stub that collects nothing; a payment is PAID only on a verified provider event. " +
+        "Skyline Air booking and administration API. Phase 6: payments run through a provider layer — Flutterwave when FLUTTERWAVE_SECRET_KEY is configured, Paystack when PAYSTACK_SECRET_KEY is configured (PAYMENT_PROVIDER can force a choice), otherwise an honest stub that collects nothing; a payment is PAID only on a verified provider event. " +
         "Phase 7: an event-driven notification engine (in-app inbox always on; email through a provider adapter that honestly records NOT_CONFIGURED until a provider is chosen — see roadmap §6.3), support tickets and CRM views for customer service. " +
         "Phase 8: Module M reporting and analytics — nine report families (revenue, bookings, passengers, flights, routes, aircraft utilization, employees, refunds, transactions) computed from live rows behind reports:read, with PDF and Excel exports behind reports:export, rendered from the same computed report so exports always match the JSON. " +
         "Admin routes accept either the shared admin API key (x-admin-key header) or a staff bearer JWT whose role holds the route's permission (see src/rbac.ts).",

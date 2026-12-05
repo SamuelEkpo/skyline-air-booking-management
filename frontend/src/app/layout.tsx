@@ -90,7 +90,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             </div>
             <div className="footer-note">
               <span>© {new Date().getFullYear()} Skyline Air — Lagos · Abuja · Accra · London · Dubai · New York</span>
-              <span>Demo build: sample schedules and fares; payments are a stub and no money is collected.</span>
+              <span>Skyline Air — flights, bookings and secure online payments.</span>
             </div>
           </div>
         </footer>

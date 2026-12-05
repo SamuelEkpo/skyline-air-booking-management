@@ -9,6 +9,7 @@ import { prisma } from "../src/prisma";
 // (env-tunable via AUTH_LOGIN_RATE_LIMIT_MAX / BOOKING_RATE_LIMIT_MAX).
 
 beforeEach(async () => {
+  await prisma.refund.deleteMany(); // refunds reference payments (FK) — completion-pass cleanup fix
   await prisma.payment.deleteMany();
   await prisma.seatReservation.deleteMany();
   await prisma.bookingPassenger.deleteMany();

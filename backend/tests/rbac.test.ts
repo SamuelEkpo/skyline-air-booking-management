@@ -20,6 +20,7 @@ import {
 // the permission → 403, a JWT whose role holds it → 200.
 
 beforeEach(async () => {
+  await prisma.refund.deleteMany(); // refunds reference payments (FK) — completion-pass cleanup fix
   await prisma.payment.deleteMany();
   await prisma.seatReservation.deleteMany();
   await prisma.bookingPassenger.deleteMany();

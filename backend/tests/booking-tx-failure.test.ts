@@ -37,6 +37,7 @@ async function firstFlightId(): Promise<string> {
 
 beforeEach(async () => {
   await prisma.notification.deleteMany();
+  await prisma.refund.deleteMany(); // refunds reference payments (FK) — completion-pass cleanup fix
   await prisma.payment.deleteMany();
   await prisma.seatReservation.deleteMany();
   await prisma.bookingPassenger.deleteMany();

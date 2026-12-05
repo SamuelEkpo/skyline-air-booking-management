@@ -32,6 +32,7 @@ const admin = (r: request.Test) => r.set("x-admin-key", ADMIN_API_KEY);
 beforeEach(async () => {
   await prisma.seatReservation.deleteMany();
   await prisma.bookingPassenger.deleteMany();
+  await prisma.refund.deleteMany(); // refunds reference payments (FK) — completion-pass cleanup fix
   await prisma.payment.deleteMany();
   await prisma.booking.deleteMany();
   await prisma.auditLog.deleteMany();
@@ -360,6 +361,17 @@ describe("seat selection at booking", () => {
   });
 });
 
+// Completion pass (2026-12-05): check-in is payment-gated — the
+// booking's newest payment must be PAID. Flip the payment row to
+// simulate a verified provider payment (real paths are Phase 6's).
+async function markPaid(reference: string) {
+  const booking = await prisma.booking.findUnique({ where: { reference } });
+  await prisma.payment.updateMany({
+    where: { bookingId: booking!.id },
+    data: { status: "PAID", paidAt: new Date() },
+  });
+}
+
 describe("check-in with Phase 4 seats", () => {
   it("check-in keeps the seat selected at booking", async () => {
     const flight = await createSmallFlight(60);
@@ -371,6 +383,7 @@ describe("check-in with Phase 4 seats", () => {
         passengers: [{ firstName: "Keep", lastName: "Seat", type: "ADULT", seat: "4C" }],
       });
     expect(created.status).toBe(201);
+    await markPaid(created.body.reference);
     const checked = await request(app).post(`/api/bookings/${created.body.reference}/check-in`);
     expect(checked.status).toBe(200);
     expect(checked.body.checkIn.seat).toBe("4C");
@@ -388,6 +401,7 @@ describe("check-in with Phase 4 seats", () => {
         passengers: [{ firstName: "Biz", lastName: "Two", type: "ADULT" }],
       });
     expect(created.status).toBe(201);
+    await markPaid(created.body.reference);
     const checked = await request(app).post(`/api/bookings/${created.body.reference}/check-in`);
     expect(checked.status).toBe(200);
     const idx = seatIndexOf(checked.body.checkIn.seat);
@@ -539,6 +553,7 @@ describe("booking modification", () => {
     // the seeded +7d flight is outside it now.
     const soon = await createSmallFlight(60);
     const checkedBooking = await bookOn(soon.id, "mod6@example.com");
+    await markPaid(checkedBooking.reference);
     const checkedIn = await request(app).post(`/api/bookings/${checkedBooking.reference}/check-in`);
     expect(checkedIn.status).toBe(200);
     expect(checkedIn.body.status).toBe("CHECKED_IN");
