@@ -489,6 +489,37 @@ async function searchFlights(origin: string, destination: string, dateStr: strin
   return flights;
 }
 
+// Public flight information board: every flight departing or arriving
+// on one day (default: today, UTC) with its live operational status.
+// This feeds the public live status board — rows come straight from the
+// flights Skyline operates (never a static sample), and `generatedAt`
+// is the moment this snapshot was produced server-side.
+app.get("/api/flights/board", async (req: Request, res: Response) => {
+  const dateParam = (req.query.date as string | undefined) ?? new Date().toISOString().slice(0, 10);
+  const range = dayRange(dateParam);
+  if (!range) {
+    return error(res, 400, "INVALID_BOARD_PARAMS", "date must be a valid YYYY-MM-DD date.");
+  }
+  const [departures, arrivals] = await Promise.all([
+    prisma.flight.findMany({
+      where: { departureAt: { gte: range.start, lt: range.end } },
+      orderBy: { departureAt: "asc" },
+      include: flightInclude,
+    }),
+    prisma.flight.findMany({
+      where: { arrivalAt: { gte: range.start, lt: range.end } },
+      orderBy: { arrivalAt: "asc" },
+      include: flightInclude,
+    }),
+  ]);
+  return res.json({
+    date: dateParam,
+    generatedAt: new Date().toISOString(),
+    departures: departures.map(flightJson),
+    arrivals: arrivals.map(flightJson),
+  });
+});
+
 app.get("/api/flights/search", async (req: Request, res: Response) => {
   const { origin, destination, date, returnDate } = req.query as Record<string, string | undefined>;
   const tripType = (req.query.tripType as string) || "ONE_WAY";

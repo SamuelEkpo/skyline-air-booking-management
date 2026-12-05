@@ -171,6 +171,25 @@ export const ROUTES: RouteDoc[] = [
     },
   },
   {
+    method: "get", path: "/api/flights/board", tag: "Flights",
+    summary: "Public flight information board: all flights departing or arriving on a day (default today, UTC) with live operational status, plus the server snapshot time",
+    parameters: [
+      { name: "date", in: "query", required: false, schema: { type: "string", format: "date" } },
+    ],
+    responses: {
+      "200": json({
+        type: "object",
+        properties: {
+          date: { type: "string", format: "date" },
+          generatedAt: { type: "string", format: "date-time" },
+          departures: { type: "array", items: ref("Flight") },
+          arrivals: { type: "array", items: ref("Flight") },
+        },
+      }),
+      "400": errorResponse("Invalid board date"),
+    },
+  },
+  {
     method: "get", path: "/api/flights/{id}", tag: "Flights", summary: "One flight by id",
     parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
     responses: { "200": json(ref("Flight")), "404": errorResponse("Flight not found") },

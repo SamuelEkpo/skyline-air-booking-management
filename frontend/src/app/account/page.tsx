@@ -3,12 +3,16 @@
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import {
+  Airport,
   AuthUser,
   Booking,
+  FALLBACK_AIRPORTS,
   NotificationRecord,
   SUPPORT_TICKET_TYPES,
   SupportTicket,
   api,
+  airportCity,
+  fetchAirports,
   formatDate,
   formatMoney,
   formatTime,
@@ -16,6 +20,7 @@ import {
   setToken,
   ticketPdfUrl,
 } from "../../lib/api";
+import { FlightProgressPanel } from "../../components/live";
 
 // Phase 3 — passenger accounts: register / sign in, and "My bookings".
 // The JWT is kept in localStorage (see lib/api.ts); bookings made while
@@ -40,6 +45,14 @@ export default function AccountPage() {
   const [ticketForm, setTicketForm] = useState({ type: "ENQUIRY", subject: "", message: "", bookingReference: "" });
   const [replyDraft, setReplyDraft] = useState("");
   const [supportNotice, setSupportNotice] = useState<string | null>(null);
+  // Redesign: the signed-in view is a sidebar dashboard; `section`
+  // picks which panel the main column shows.
+  const [section, setSection] = useState<"bookings" | "details" | "flight" | "inbox" | "support">("bookings");
+  const [airports, setAirports] = useState<Airport[]>(FALLBACK_AIRPORTS);
+
+  useEffect(() => {
+    fetchAirports().then(setAirports);
+  }, []);
 
   const loadBookings = useCallback(async () => {
     try {
@@ -332,21 +345,82 @@ export default function AccountPage() {
     );
   }
 
+  // The next trip that still lies ahead (with a small grace window so
+  // a just-departed flight remains the "current" trip for a while).
+  const nextBooking =
+    bookings
+      .filter(
+        (b) =>
+          b.status !== "CANCELLED" &&
+          new Date(b.flight.departureAt).getTime() >= Date.now() - 2 * 3600_000,
+      )
+      .sort((a, b) => +new Date(a.flight.departureAt) - +new Date(b.flight.departureAt))[0] ?? null;
+
+  const sideItem = (key: typeof section, icon: string, label: string, badge?: number) => (
+    <button
+      type="button"
+      className={`side-item${section === key ? " active" : ""}`}
+      onClick={() => setSection(key)}
+      aria-current={section === key ? "page" : undefined}
+    >
+      <span className="side-icon" aria-hidden="true">
+        {icon}
+      </span>
+      {label}
+      {badge !== undefined && badge > 0 && <span className="side-badge badge badge-amber">{badge}</span>}
+    </button>
+  );
+
   return (
     <main className="container">
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", flexWrap: "wrap", gap: "0.6rem" }}>
-        <div>
-          <h1 className="page-title">My bookings</h1>
-          <p className="page-sub">
-            Signed in as {user.firstName} {user.lastName} ({user.email})
-          </p>
-        </div>
-        <button type="button" className="btn btn-ghost btn-sm" onClick={signOut}>
-          Sign out
-        </button>
-      </div>
+      <div className="dash-layout">
+        <aside className="dash-sidebar" aria-label="My trips navigation">
+          <Link className="side-item" href="/">
+            <span className="side-icon" aria-hidden="true">✈</span>
+            Book Tickets
+          </Link>
+          {sideItem("bookings", "▦", "Manage Bookings", bookings.length)}
+          <Link
+            className="side-item"
+            href={nextBooking ? `/manage?ref=${nextBooking.reference}` : "/manage"}
+          >
+            <span className="side-icon" aria-hidden="true">✓</span>
+            Check In
+          </Link>
+          {sideItem("details", "♟", "Passenger Details")}
+          {sideItem("flight", "◷", "Flight Details")}
+          {sideItem("inbox", "✉", "Notifications", unreadCount)}
+          {sideItem("support", "☎", "Support", supportTickets.filter((t) => t.status === "OPEN").length)}
+          <div className="profile-chip">
+            <span className="avatar-circle" aria-hidden="true">
+              {user.firstName.slice(0, 1)}
+              {user.lastName.slice(0, 1)}
+            </span>
+            <span>
+              <span className="pc-name">
+                {user.firstName} {user.lastName}
+              </span>
+              <br />
+              <span className="pc-sub">{user.email}</span>
+            </span>
+          </div>
+          <button type="button" className="side-item" onClick={signOut}>
+            <span className="side-icon" aria-hidden="true">⎋</span>
+            Sign out
+          </button>
+        </aside>
 
-      <form className="panel" style={{ marginTop: "1rem" }} onSubmit={saveProfile}>
+        <div className="dash-main">
+          <div className="dash-topbar">
+            <h1>Welcome back, {user.firstName}</h1>
+            <span className="live-src">
+              {bookings.length} booking{bookings.length === 1 ? "" : "s"} on this account
+            </span>
+          </div>
+
+          {section === "details" && (
+            <>
+              <form className="panel" style={{ marginTop: 0 }} onSubmit={saveProfile}>
         <h2 style={{ marginTop: 0 }}>Profile</h2>
         <div className="form-grid">
           <label className="field">
@@ -389,9 +463,99 @@ export default function AccountPage() {
         <button type="submit" className="btn btn-primary" disabled={busy}>
           {busy ? "Saving…" : "Save profile"}
         </button>
-      </form>
+              </form>
+            </>
+          )}
 
-      {bookings.length === 0 && (
+          {section === "flight" && (
+            <>
+              {nextBooking ? (
+                <>
+                  <div className="plan-panel">
+                    <div className="plan-panel-inner">
+                      <span className="label" style={{ color: "#bfd6e8" }}>Your next flight</span>
+                      <h2 className="display">
+                        {airportCity(airports, nextBooking.flight.origin)} →{" "}
+                        {airportCity(airports, nextBooking.flight.destination)}
+                      </h2>
+                      <p>
+                        {nextBooking.flight.flightNumber} · {formatDate(nextBooking.flight.departureAt)} ·
+                        departs {formatTime(nextBooking.flight.departureAt)} · Ref {nextBooking.reference}
+                      </p>
+                    </div>
+                  </div>
+                  <FlightProgressPanel flight={nextBooking.flight} airports={airports} />
+                </>
+              ) : (
+                <div className="empty-state">
+                  No upcoming flight to track yet. When you book a trip, its live progress will appear here.
+                </div>
+              )}
+            </>
+          )}
+
+          {section === "bookings" && (
+            <>
+              {nextBooking && (
+                <section className="panel" style={{ marginTop: 0 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.6rem", flexWrap: "wrap" }}>
+                    <span className="label">Upcoming trip</span>
+                    <span className={`badge ${nextBooking.status === "CHECKED_IN" ? "badge-sky" : "badge-green"}`}>
+                      ● {nextBooking.status === "CHECKED_IN" ? "Checked in" : "Confirmed"}
+                    </span>
+                  </div>
+                  <div className="route-big" style={{ marginTop: "0.9rem" }}>
+                    <div className="code">
+                      {nextBooking.flight.origin}
+                      <small>
+                        {airportCity(airports, nextBooking.flight.origin)} · {formatTime(nextBooking.flight.departureAt)}
+                      </small>
+                    </div>
+                    <div className="plane-line">
+                      ✈
+                      <small>
+                        {nextBooking.flight.flightNumber} · {formatDate(nextBooking.flight.departureAt)}
+                      </small>
+                    </div>
+                    <div className="code" style={{ textAlign: "right" }}>
+                      {nextBooking.flight.destination}
+                      <small>
+                        {airportCity(airports, nextBooking.flight.destination)} · {formatTime(nextBooking.flight.arrivalAt)}
+                      </small>
+                    </div>
+                  </div>
+                  <div className="meta-grid">
+                    <div className="meta-tile">
+                      <div className="mt-label">Date</div>
+                      <div className="mt-value">{formatDate(nextBooking.flight.departureAt)}</div>
+                    </div>
+                    <div className="meta-tile">
+                      <div className="mt-label">Seat</div>
+                      <div className="mt-value">
+                        {nextBooking.checkIn?.seat ?? nextBooking.passengers[0]?.seat ?? "At check-in"}
+                      </div>
+                    </div>
+                    <div className="meta-tile">
+                      <div className="mt-label">Booking ref</div>
+                      <div className="mt-value">{nextBooking.reference}</div>
+                    </div>
+                    <div className="meta-tile">
+                      <div className="mt-label">Ticket</div>
+                      <div className="mt-value">{nextBooking.tickets?.[0]?.ticketNumber ?? "Issued at payment"}</div>
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: "0.6rem", flexWrap: "wrap", marginTop: "1rem" }}>
+                    <Link className="btn btn-primary btn-sm" href={`/manage?ref=${nextBooking.reference}`}>
+                      {nextBooking.status === "CHECKED_IN" ? "View boarding pass" : "Check in"}
+                    </Link>
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => setSection("flight")}>
+                      Flight details
+                    </button>
+                  </div>
+                </section>
+              )}
+
+              {bookings.length === 0 && (
         <div className="empty-state">
           No bookings on this account yet. <Link href="/">Search for a flight</Link> — bookings you make
           while signed in will show up here.
@@ -462,8 +626,12 @@ export default function AccountPage() {
           </p>
         </section>
       ))}
+            </>
+          )}
 
-      <section className="panel" style={{ marginTop: "1rem" }}>
+          {section === "inbox" && (
+            <>
+              <section className="panel" style={{ marginTop: 0 }}>
         <h2 style={{ marginTop: 0 }}>
           Notifications{" "}
           {unreadCount > 0 && <span className="badge badge-amber">{unreadCount} unread</span>}
@@ -491,8 +659,12 @@ export default function AccountPage() {
           ))}
         </ul>
       </section>
+            </>
+          )}
 
-      <section className="panel" style={{ marginTop: "1rem" }}>
+          {section === "support" && (
+            <>
+      <section className="panel" style={{ marginTop: 0 }}>
         <h2 style={{ marginTop: 0 }}>Support</h2>
         {supportNotice && (
           <div className="notice notice-sky" role="status" style={{ marginBottom: "0.8rem" }}>
@@ -631,6 +803,10 @@ export default function AccountPage() {
           </button>
         </form>
       </section>
+            </>
+          )}
+        </div>
+      </div>
     </main>
   );
 }

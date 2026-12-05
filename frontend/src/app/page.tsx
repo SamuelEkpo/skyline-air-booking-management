@@ -2,6 +2,8 @@
 
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { FlightBoard, LiveBoard, fetchBoard } from "../components/live";
 import {
   Airport,
   Booking,
@@ -149,7 +151,19 @@ function FlightCard({
 }
 
 export default function HomePage() {
+  const router = useRouter();
   const [airports, setAirports] = useState<Airport[]>(FALLBACK_AIRPORTS);
+  // Booking widget tabs (Book / My Flight / Check-in): My Flight and
+  // Check-in hand off to the manage page's real lookup via ?ref=.
+  const [widgetTab, setWidgetTab] = useState<"book" | "flight" | "checkin">("book");
+  const [retrieveRef, setRetrieveRef] = useState("");
+  const widgetRef = useRef<HTMLDivElement>(null);
+  // Live status board + offers + routes: all read from Skyline's own
+  // API (board endpoint + search), refreshed on a timer. Nothing here
+  // renders sample numbers.
+  const [board, setBoard] = useState<FlightBoard | null>(null);
+  const [boardLoading, setBoardLoading] = useState(true);
+  const [offers, setOffers] = useState<{ origin: string; destination: string; flight: Flight }[]>([]);
   const [tripType, setTripType] = useState<"ONE_WAY" | "ROUND_TRIP">("ONE_WAY");
   const [origin, setOrigin] = useState("LOS");
   const [destination, setDestination] = useState("ABV");
@@ -183,6 +197,75 @@ export default function HomePage() {
   useEffect(() => {
     fetchAirports().then(setAirports);
   }, []);
+
+  // Live board: today's departures/arrivals from the operations
+  // system, refreshed every minute.
+  useEffect(() => {
+    let live = true;
+    const loadBoard = () =>
+      fetchBoard()
+        .then((d) => {
+          if (live) {
+            setBoard(d);
+            setBoardLoading(false);
+          }
+        })
+        .catch(() => {
+          if (live) setBoardLoading(false);
+        });
+    loadBoard();
+    const id = setInterval(loadBoard, 60000);
+    return () => {
+      live = false;
+      clearInterval(id);
+    };
+  }, []);
+
+  // Best offers: the cheapest real flight on each featured route for
+  // next week, straight from search — routes with no flights that day
+  // simply don't appear.
+  useEffect(() => {
+    let live = true;
+    const routes: [string, string][] = [
+      ["LOS", "LHR"],
+      ["LOS", "DXB"],
+      ["LOS", "ACC"],
+      ["ABV", "LOS"],
+    ];
+    Promise.all(
+      routes.map(async ([o, d]) => {
+        try {
+          const data = await api<{ outbound: Flight[] }>(
+            `/api/flights/search?origin=${o}&destination=${d}&date=${datePlus(7)}&tripType=ONE_WAY&passengers=1`,
+          );
+          if (!data.outbound.length) return null;
+          const best = data.outbound.reduce((a, b) => (Number(a.price) <= Number(b.price) ? a : b));
+          return { origin: o, destination: d, flight: best };
+        } catch {
+          return null;
+        }
+      }),
+    ).then((list) => {
+      if (live) setOffers(list.filter((x): x is { origin: string; destination: string; flight: Flight } => x !== null));
+    });
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  function retrieve(e: React.FormEvent) {
+    e.preventDefault();
+    const ref = retrieveRef.trim().toUpperCase();
+    if (ref) router.push(`/manage?ref=${encodeURIComponent(ref)}`);
+  }
+
+  function bookOffer(o: { origin: string; destination: string }) {
+    setOrigin(o.origin);
+    setDestination(o.destination);
+    setDate(datePlus(7));
+    setWidgetTab("book");
+    widgetRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
 
   // Keep one traveller row per passenger chosen in the search form.
   useEffect(() => {
@@ -364,21 +447,95 @@ export default function HomePage() {
     (tripType === "ROUND_TRIP" && selectedRet ? perFlightEstimate(selectedRet) : 0);
   const currency = selectedOut?.currency ?? "NGN";
 
+  // Popular routes & one-way fares, computed from today's live board:
+  // cheapest departure per route, with the operating aircraft.
+  const routeMap = new Map<
+    string,
+    { origin: string; destination: string; aircraft: string | null; duration: number; price: string; currency: string }
+  >();
+  for (const f of board?.departures ?? []) {
+    const key = `${f.origin}-${f.destination}`;
+    const cur = routeMap.get(key);
+    if (!cur || Number(f.price) < Number(cur.price)) {
+      routeMap.set(key, {
+        origin: f.origin,
+        destination: f.destination,
+        aircraft: f.aircraft,
+        duration: f.durationMinutes,
+        price: f.price,
+        currency: f.currency,
+      });
+    }
+  }
+  const routeRows = [...routeMap.values()].slice(0, 8);
+
+  const offerGradient = (code: string): string =>
+    ({
+      LHR: "linear-gradient(140deg, #2e86c9, #0a4d8c 70%)",
+      DXB: "linear-gradient(140deg, #fb923c, #b45309 75%)",
+      ACC: "linear-gradient(140deg, #0e9f6e, #065f46 75%)",
+      LOS: "linear-gradient(140deg, #f59e0b, #92400e 75%)",
+    })[code] ?? "linear-gradient(140deg, #2e86c9, #0a4d8c 70%)";
+
+  const offerCategory = (o: { origin: string; destination: string }): string => {
+    const dest = airports.find((a) => a.code === o.destination);
+    if (dest?.country === "Nigeria") return "Domestic";
+    if (dest?.country === "Ghana") return "West Africa";
+    return "International";
+  };
+
   return (
     <>
-      <section className="hero">
-        <svg className="hero-plane" width="120" height="120" viewBox="0 0 24 24" fill="#fff" aria-hidden="true">
-          <path d="M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z" stroke="#fff" strokeWidth="1.4" fill="none" strokeLinejoin="round" />
-        </svg>
-        <div className="hero-cloud" style={{ width: 220, height: 46, top: "18%", left: "8%" }} />
-        <div className="hero-cloud" style={{ width: 150, height: 34, top: "62%", right: "10%", animationDelay: "-8s" }} />
-        <h1>Where will Skyline take you?</h1>
-        <p>
-          Flights across Nigeria, West Africa and the world — book in minutes, manage your trip anytime.
-        </p>
-      </section>
-
       <main className="container">
+        <section className="hero-landing">
+          <div className="hero-copy">
+            <span className="hero-pill">★ Rated for comfort &amp; care across West Africa</span>
+            <h1 className="display">
+              Nigeria&apos;s Wings,
+              <br />
+              <span>The World&apos;s Sky.</span>
+            </h1>
+            <p>
+              From Lagos to London, Abuja to Accra — Skyline Air connects the cities you love with honest
+              fares, generous baggage and crews who treat every seat like home.
+            </p>
+            <div className="hero-stats">
+              <div>
+                <b>{airports.length}</b>
+                <span>Destinations</span>
+              </div>
+              <div>
+                <b>{board ? board.departures.length : "—"}</b>
+                <span>Flights today</span>
+              </div>
+              <div>
+                <b>23 kg</b>
+                <span>Checked baggage</span>
+              </div>
+              <div>
+                <b>4</b>
+                <span>Cabin classes</span>
+              </div>
+            </div>
+          </div>
+          <div className="hero-visual" aria-hidden="true">
+            <div className="sun" />
+            <div className="cloudband" style={{ bottom: "16%" }} />
+            <div className="cloudband" style={{ bottom: "4%", opacity: 0.8 }} />
+            <svg className="plane-hero" viewBox="0 0 640 360" fill="none">
+              <path
+                d="M60 250 L560 90 L470 250 L400 205 L330 300 L300 215 L150 280 Z"
+                fill="#ffffff"
+                opacity="0.95"
+              />
+              <path d="M300 215 L330 300 L372 232 L400 205 Z" fill="#0a4d8c" opacity="0.85" />
+              <circle cx="430" cy="168" r="7" fill="#0a4d8c" opacity="0.7" />
+              <circle cx="462" cy="158" r="7" fill="#0a4d8c" opacity="0.7" />
+              <circle cx="494" cy="148" r="7" fill="#0a4d8c" opacity="0.7" />
+            </svg>
+          </div>
+        </section>
+
         <div className="steps" aria-hidden="true">
           {["Search", "Select flight", "Passenger details", "Confirmed"].map((label, i) => (
             <span key={label} className={`step${stage === i ? " active" : ""}${stage > i ? " done" : ""}`}>
@@ -388,7 +545,58 @@ export default function HomePage() {
           ))}
         </div>
 
-        <form className="search-panel" onSubmit={search}>
+        <div className="booking-widget" ref={widgetRef}>
+          <div className="widget-tabs" role="tablist" aria-label="Booking widget">
+            {(
+              [
+                ["book", "Book"],
+                ["flight", "My Flight"],
+                ["checkin", "Check-in"],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                role="tab"
+                aria-selected={widgetTab === key}
+                className={widgetTab === key ? "active" : ""}
+                onClick={() => setWidgetTab(key)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {widgetTab !== "book" ? (
+            <div className="widget-pane">
+              <form className="retrieve-grid" onSubmit={retrieve}>
+                <label className="field">
+                  Booking reference
+                  <input
+                    value={retrieveRef}
+                    onChange={(e) => setRetrieveRef(e.target.value)}
+                    placeholder="SKY-XXXXXX"
+                    required
+                    autoComplete="off"
+                  />
+                </label>
+                <button
+                  type="submit"
+                  className={`btn ${widgetTab === "checkin" ? "btn-gold" : "btn-primary"}`}
+                  style={{ width: "auto", marginTop: 0 }}
+                >
+                  {widgetTab === "checkin" ? "Check in" : "Retrieve booking"}
+                </button>
+              </form>
+              <p className="live-src" style={{ marginTop: "0.7rem" }}>
+                {widgetTab === "checkin"
+                  ? "Online check-in opens 48 hours before departure and closes 60 minutes before. Enter your booking reference to continue to check-in."
+                  : "Enter the reference from your confirmation to view your trip, change your flight or cancel."}
+              </p>
+            </div>
+          ) : (
+            <div className="widget-pane">
+              <form className="search-panel" onSubmit={search}>
           <div className="segmented" role="tablist" aria-label="Trip type">
             <button type="button" className={tripType === "ONE_WAY" ? "active" : ""} onClick={() => setTripType("ONE_WAY")}>
               One way
@@ -456,7 +664,10 @@ export default function HomePage() {
               "Search flights"
             )}
           </button>
-        </form>
+              </form>
+            </div>
+          )}
+        </div>
 
         {error && <div className="error-box">{error}</div>}
 
@@ -713,6 +924,111 @@ export default function HomePage() {
               >
                 Book another flight
               </button>
+            </div>
+          </section>
+        )}
+
+        <LiveBoard board={board} airports={airports} loading={boardLoading} />
+
+        {offers.length > 0 && (
+          <section id="offers">
+            <div className="section-head" style={{ display: "flex", alignItems: "flex-end", gap: "1rem", flexWrap: "wrap" }}>
+              <div>
+                <span className="label">Hand-picked for you</span>
+                <h2 className="display">Best offers this week</h2>
+              </div>
+              <span className="live-src" style={{ marginLeft: "auto" }}>
+                Live fares from search · {formatDate(datePlus(7))}
+              </span>
+            </div>
+            <div className="offers-grid">
+              {offers.map((o, i) => (
+                <article className="offer-card" key={`${o.origin}-${o.destination}`} style={{ animationDelay: `${i * 80}ms` }}>
+                  <div className="offer-thumb" style={{ background: offerGradient(o.destination) }}>
+                    <span className="offer-city">{airportCity(airports, o.destination)}</span>
+                    <svg width="90" height="90" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <path d="M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z" stroke="#fff" strokeWidth="1.4" strokeLinejoin="round" />
+                    </svg>
+                  </div>
+                  <div className="offer-body">
+                    <span className={`badge ${o.destination === "ACC" ? "badge-green" : o.destination === "LOS" ? "badge-sky" : "badge-amber"}`} style={{ alignSelf: "flex-start" }}>
+                      {offerCategory(o)}
+                    </span>
+                    <h3>
+                      {airportCity(airports, o.origin)} → {airportCity(airports, o.destination)}
+                    </h3>
+                    <span className="offer-sub">
+                      {airports.find((a) => a.code === o.destination)?.name ?? o.destination} ·{" "}
+                      {formatDuration(o.flight.durationMinutes)} · {o.flight.flightNumber}
+                    </span>
+                    <div className="offer-foot">
+                      <span>
+                        <span className="from">one-way from</span>
+                        <span className="amount">{formatMoney(o.flight.price, o.flight.currency)}</span>
+                      </span>
+                      <button
+                        type="button"
+                        className="arrow-btn"
+                        aria-label={`Book ${o.origin} to ${o.destination}`}
+                        onClick={() => bookOffer(o)}
+                      >
+                        →
+                      </button>
+                    </div>
+                  </div>
+                </article>
+              ))}
+            </div>
+          </section>
+        )}
+
+        <div className="trust-bar">
+          <span>✓ Seats held the moment you confirm</span>
+          <span>✓ Manage or cancel online in minutes</span>
+          <span>✓ Pay in Naira, no hidden FX fees</span>
+          <span>✓ E-ticket &amp; QR boarding pass included</span>
+        </div>
+
+        {routeRows.length > 0 && (
+          <section id="destinations">
+            <div className="section-head">
+              <span className="label">Where we fly</span>
+              <h2 className="display">Popular routes &amp; one-way fares</h2>
+            </div>
+            <div className="table-wrap" style={{ marginTop: "1.1rem" }} id="routes">
+              <table className="data">
+                <thead>
+                  <tr>
+                    <th>Route</th>
+                    <th>Aircraft</th>
+                    <th>Duration</th>
+                    <th>One-way from</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {routeRows.map((r) => (
+                    <tr key={`${r.origin}-${r.destination}`}>
+                      <td>
+                        <strong>
+                          {airportCity(airports, r.origin)} → {airportCity(airports, r.destination)}
+                        </strong>{" "}
+                        <span style={{ color: "var(--muted)" }}>
+                          ({r.origin} → {r.destination})
+                        </span>
+                      </td>
+                      <td>{r.aircraft ?? "—"}</td>
+                      <td>{formatDuration(r.duration)}</td>
+                      <td>
+                        <strong>{formatMoney(r.price, r.currency)}</strong>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <p style={{ padding: "0 1.2rem 0.9rem", color: "var(--muted)", fontSize: "0.82rem" }}>
+                Fares are the cheapest seats on today&apos;s live schedule for each route — search above for
+                the date you want to fly.
+              </p>
             </div>
           </section>
         )}

@@ -96,6 +96,11 @@ export default function AdminPage() {
   const [crmError, setCrmError] = useState<string | null>(null);
   const [crmNoteDraft, setCrmNoteDraft] = useState("");
   const [crmTagsDraft, setCrmTagsDraft] = useState("");
+  // Redesign (preview view 3): a wider bookings window powers the
+  // bookings-by-day chart, and loadedAt stamps the header pill so the
+  // page never implies fresher data than it actually holds.
+  const [chartBookings, setChartBookings] = useState<Booking[]>([]);
+  const [loadedAt, setLoadedAt] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   // Phase 3: the dashboard sits behind the admin key. The key is kept in
@@ -177,6 +182,16 @@ export default function AdminPage() {
         setSupportVisible(false);
         setDeliveryLog([]);
       }
+      // Redesign: the bookings-by-day chart reads a wider window than
+      // the 25-row table below. Non-fatal — if it fails, the chart
+      // falls back to the table's rows and says so in its caption.
+      try {
+        const wide = await api<{ bookings: Booking[] }>("/api/admin/bookings?limit=200");
+        setChartBookings(wide.bookings);
+      } catch {
+        setChartBookings([]);
+      }
+      setLoadedAt(new Date().toISOString());
     } catch (err) {
       const message = err instanceof Error ? err.message : "Could not load dashboard data.";
       if (message.toLowerCase().includes("admin key")) {
@@ -198,6 +213,8 @@ export default function AdminPage() {
         setOpenSupport(null);
         setDeliveryLog([]);
         setCrmProfile(null);
+        setChartBookings([]);
+        setLoadedAt(null);
         setError("That admin key was not accepted. Please try again.");
       } else {
         setError(message);
@@ -238,6 +255,8 @@ export default function AdminPage() {
     setOpenSupport(null);
     setDeliveryLog([]);
     setCrmProfile(null);
+    setChartBookings([]);
+    setLoadedAt(null);
     setLocked(true);
   }
 
@@ -406,26 +425,111 @@ export default function AdminPage() {
     }
   }
 
+  // Redesign (preview view 3): everything in the ops strip, charts and
+  // alert cards is computed here from the data loaded above — no
+  // stored, sampled or sample statistics anywhere on this page.
+  const todayKey = new Date().toDateString();
+  const todaysFlights = flights.filter((f) => new Date(f.departureAt).toDateString() === todayKey);
+  const airborneNow = flights.filter((f) => f.status === "DEPARTED" || f.status === "IN_TRANSIT").length;
+  const delayedFlights = flights.filter((f) => f.status === "DELAYED");
+  const cancelledToday = todaysFlights.filter((f) => f.status === "CANCELLED").length;
+  const onTimeToday = todaysFlights.filter((f) => f.status !== "DELAYED" && f.status !== "CANCELLED").length;
+  const onTimePct = todaysFlights.length > 0 ? Math.round((100 * onTimeToday) / todaysFlights.length) : null;
+  const passengersToday = todaysFlights.reduce((sum, f) => sum + f.seatsSold, 0);
+  const openSupportCount = supportTickets.filter((t) => t.status === "OPEN").length;
+
+  // Bookings by day for the last seven days, from the widest bookings
+  // window loaded (the chart fetch, falling back to the table's rows).
+  const chartSource = chartBookings.length > 0 ? chartBookings : bookings;
+  const dayBars = Array.from({ length: 7 }, (_, i) => {
+    const d = new Date();
+    d.setDate(d.getDate() - (6 - i));
+    const key = d.toDateString();
+    return {
+      key,
+      label: d.toLocaleDateString("en-GB", { weekday: "short" }),
+      count: chartSource.filter((b) => new Date(b.createdAt).toDateString() === key).length,
+    };
+  });
+  const dayBarMax = Math.max(1, ...dayBars.map((d) => d.count));
+  const topRouteMax = Math.max(1, ...(stats?.topRoutes.map((r) => r.bookings) ?? [1]));
+
+  const alertLines: { text: string; value: string }[] = [];
+  for (const f of delayedFlights.slice(0, 3)) {
+    alertLines.push({ text: `${f.flightNumber} ${f.origin} → ${f.destination} delayed`, value: formatTime(f.departureAt) });
+  }
+  if (delayedFlights.length > 3) {
+    alertLines.push({ text: `+${delayedFlights.length - 3} more delayed flights`, value: "" });
+  }
+  if (cancelledToday > 0) {
+    alertLines.push({ text: "Cancellations today", value: String(cancelledToday) });
+  }
+  if ((stats?.totals.aircraftUnderMaintenance ?? 0) > 0) {
+    alertLines.push({ text: "Aircraft in maintenance", value: String(stats?.totals.aircraftUnderMaintenance) });
+  }
+  if (supportVisible && openSupportCount > 0) {
+    alertLines.push({ text: "Open support tickets", value: String(openSupportCount) });
+  }
+  if ((stats?.bookingsByStatus.PENDING ?? 0) > 0) {
+    alertLines.push({ text: "Bookings pending payment", value: String(stats?.bookingsByStatus.PENDING) });
+  }
+
+  // Anchor chips only ever point at sections that are actually
+  // rendered for this credential — no dead links.
+  const adminTabs: { id: string; label: string }[] = stats
+    ? [
+        { id: "overview", label: "Overview" },
+        ...(flights.length > 0 ? [{ id: "flights", label: "Flights" }] : []),
+        { id: "operations", label: "Operations" },
+        { id: "finance", label: "Finance" },
+        { id: "analytics", label: "Analytics" },
+        ...(bookings.length > 0 ? [{ id: "bookings", label: "Bookings" }] : []),
+        ...(employeesVisible ? [{ id: "staff", label: "Staff" }] : []),
+        ...(passengers.length > 0 ? [{ id: "passengers", label: "Passengers" }] : []),
+        ...(supportVisible
+          ? [
+              { id: "support", label: "Support" },
+              { id: "notifications", label: "Notifications" },
+            ]
+          : []),
+        ...(auditLogs.length > 0 ? [{ id: "audit", label: "Audit log" }] : []),
+      ]
+    : [];
+
   return (
     <main className="container">
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", flexWrap: "wrap", gap: "0.6rem" }}>
-        <div>
-          <h1 className="page-title">Operations dashboard</h1>
-          <p className="page-sub">Live view of the Skyline Air network, flights and reservations.</p>
-        </div>
-        <div style={{ display: "flex", gap: "0.5rem" }}>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={load} disabled={loading}>
-            {loading ? "Refreshing…" : "↻ Refresh"}
-          </button>
-          {!locked && (
-            <button type="button" className="btn btn-ghost btn-sm" onClick={lock}>
-              Lock
+      <header className="admin-head">
+        <div className="admin-head-copy">
+          <span className="health-pill">
+            <span className="live-dot" />
+            {stats && loadedAt ? `Operations data · updated ${formatTime(loadedAt)}` : "Staff operations console"}
+          </span>
+          <h1>Operations overview</h1>
+          <p>
+            The Skyline Air network at a glance — flights, reservations, fleet and crew, computed from
+            the operations database every time this page loads or refreshes.
+          </p>
+          <div style={{ display: "flex", gap: "0.5rem", marginTop: "1.1rem", flexWrap: "wrap" }}>
+            <button type="button" className="btn btn-primary btn-sm" onClick={load} disabled={loading}>
+              {loading ? "Refreshing…" : "↻ Refresh"}
             </button>
-          )}
+            {!locked && (
+              <button type="button" className="btn btn-ghost btn-sm" onClick={lock}>
+                Lock
+              </button>
+            )}
+          </div>
         </div>
-      </div>
+        <div className="admin-head-visual" aria-hidden="true">
+          <div className="cloudband" style={{ top: "16%" }} />
+          <div className="cloudband" style={{ top: "58%", height: 44 }} />
+          <svg viewBox="0 0 24 24" fill="#ffffff" role="presentation">
+            <path d="M21.5 15.5v-2l-8.5-5V3.5a1.5 1.5 0 0 0-3 0v5l-8.5 5v2l8.5-2.5v5L7 20v1.5h3.5L12 20l1.5 1.5H17V20l-3.5-2v-5l8.5 2.5z" />
+          </svg>
+        </div>
+      </header>
 
-      <div className="notice notice-amber" style={{ marginTop: 0, marginBottom: "1.2rem" }}>
+      <div className="notice notice-amber" style={{ marginTop: "1rem", marginBottom: "1.2rem" }}>
         Staff only — this dashboard is protected by the admin key (Phase 3). Payments are still a stub:
         “booked value” below is the value of confirmed bookings, not collected revenue.
       </div>
@@ -465,7 +569,42 @@ export default function AdminPage() {
 
       {stats && (
         <>
-          <section className="stat-grid">
+          <section className="ops-strip" aria-label="Operations right now">
+            <div>
+              <span className="live-badge on-dark">
+                <span className="live-dot" /> Live
+              </span>
+              <div className="ops-lab">Skyline operations</div>
+            </div>
+            <div>
+              <div className="ops-num">{airborneNow}</div>
+              <div className="ops-lab">Airborne now</div>
+            </div>
+            <div>
+              <div className="ops-num">{onTimePct === null ? "—" : `${onTimePct}%`}</div>
+              <div className="ops-lab">On-time today</div>
+            </div>
+            <div>
+              <div className="ops-num">{delayedFlights.length}</div>
+              <div className="ops-lab">Active delays</div>
+            </div>
+            <div className="ops-side">
+              <div className="ops-big">{todaysFlights.length} departures today</div>
+              <div className="ops-small">
+                {passengersToday.toLocaleString()} passengers booked on them · {formatDate(new Date().toISOString())}
+              </div>
+            </div>
+          </section>
+
+          <nav className="admin-tabs" aria-label="Dashboard sections">
+            {adminTabs.map((t) => (
+              <a key={t.id} href={`#${t.id}`}>
+                {t.label}
+              </a>
+            ))}
+          </nav>
+
+          <section className="stat-grid" id="overview">
             {[
               { label: "Flights scheduled", value: String(stats.totals.flights), sub: `${stats.totals.upcomingFlights} upcoming` },
               { label: "Bookings", value: String(stats.totals.bookings), sub: `${stats.totals.seatsSold} seats sold` },
@@ -496,14 +635,71 @@ export default function AdminPage() {
 
           <section className="table-wrap" style={{ paddingBottom: "1.1rem" }}>
             <h3>Network health</h3>
+            <div className="charts-grid">
+              <div className="chart-card">
+                <h4>Network load factor</h4>
+                <div className="gauge-wrap">
+                  <svg viewBox="0 0 200 112" width="100%" role="img" aria-label={`Load factor ${stats.occupancy.soldPercent} percent`}>
+                    <path d="M20 100 A 80 80 0 0 1 180 100" fill="none" stroke="#e3edf5" strokeWidth="14" strokeLinecap="round" />
+                    <path
+                      d="M20 100 A 80 80 0 0 1 180 100"
+                      fill="none"
+                      stroke="#0b5fa5"
+                      strokeWidth="14"
+                      strokeLinecap="round"
+                      pathLength={100}
+                      strokeDasharray={`${Math.min(100, stats.occupancy.soldPercent)} 100`}
+                    />
+                  </svg>
+                  <div className="gauge-num">{stats.occupancy.soldPercent}%</div>
+                  <div className="gauge-lab">Seats sold</div>
+                </div>
+                <p className="chart-caption">
+                  {(stats.occupancy.capacity - stats.occupancy.available).toLocaleString()} of{" "}
+                  {stats.occupancy.capacity.toLocaleString()} seats sold across scheduled flights.
+                </p>
+              </div>
+              <div className="chart-card">
+                <h4>Bookings by day</h4>
+                <div className="bars-row">
+                  {dayBars.map((d) => (
+                    <div key={d.key} className={`bar-col${d.count > 0 && d.count === dayBarMax ? " peak" : ""}`}>
+                      <span className="bar-val">{d.count}</span>
+                      <div className="bar-fill" style={{ height: `${Math.max(4, (d.count / dayBarMax) * 100)}%` }} />
+                      <span className="bar-day">{d.label}</span>
+                    </div>
+                  ))}
+                </div>
+                <p className="chart-caption">
+                  Bookings created per day over the last 7 days, counted from the latest {chartSource.length}{" "}
+                  bookings
+                  {chartSource.length < stats.totals.bookings
+                    ? ` of ${stats.totals.bookings} in total.`
+                    : " — every booking in the system."}
+                </p>
+              </div>
+              <div className="chart-card">
+                <h4>Top routes</h4>
+                {stats.topRoutes.length === 0 && (
+                  <p className="chart-caption">No bookings yet — routes appear here as reservations are made.</p>
+                )}
+                {stats.topRoutes.slice(0, 5).map((r, i) => (
+                  <div key={r.route} className={`prog-row${i === 0 ? " hot" : ""}`}>
+                    <span className="prog-label">{r.route}</span>
+                    <span className="prog-pct">
+                      {r.bookings} booking{r.bookings === 1 ? "" : "s"} · {r.seats} seats
+                    </span>
+                    <div className="prog">
+                      <div style={{ width: `${Math.max(4, (r.bookings / topRouteMax) * 100)}%` }} />
+                    </div>
+                  </div>
+                ))}
+                {stats.topRoutes.length > 0 && (
+                  <p className="chart-caption">Busiest routes by bookings across the network.</p>
+                )}
+              </div>
+            </div>
             <div style={{ padding: "0.4rem 1.2rem 0" }}>
-              <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.9rem", color: "var(--muted)", marginBottom: "0.4rem" }}>
-                <span>Seats sold across all flights</span>
-                <span>{stats.occupancy.soldPercent}%</span>
-              </div>
-              <div className="bar" style={{ minWidth: "100%" }}>
-                <div style={{ width: `${Math.min(100, stats.occupancy.soldPercent)}%` }} />
-              </div>
               <div style={{ marginTop: "1rem" }}>
                 <div style={{ fontWeight: 700, marginBottom: "0.5rem" }}>Bookings by status</div>
                 <div className="chip-row">
@@ -515,25 +711,65 @@ export default function AdminPage() {
                   {Object.keys(stats.bookingsByStatus).length === 0 && <span style={{ color: "var(--muted)" }}>No bookings yet</span>}
                 </div>
               </div>
-              {stats.topRoutes.length > 0 && (
-                <div style={{ marginTop: "1rem" }}>
-                  <div style={{ fontWeight: 700, marginBottom: "0.5rem" }}>Busiest flights</div>
-                  <div className="chip-row">
-                    {stats.topRoutes.map((r) => (
-                      <span key={r.route} className="badge badge-sky">
-                        {r.route} — {r.bookings} booking{r.bookings === 1 ? "" : "s"}, {r.seats} seats
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              )}
             </div>
           </section>
+
+          <div className="mini-grid">
+            <div className="mini-card">
+              <h4>⚠ Alerts</h4>
+              {alertLines.length === 0 ? (
+                <p className="mini-note">
+                  No active alerts — no delayed flights, no cancellations today and no queues waiting on
+                  attention.
+                </p>
+              ) : (
+                <ul>
+                  {alertLines.map((a) => (
+                    <li key={a.text}>
+                      {a.text}
+                      {a.value && <span>{a.value}</span>}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+            <div className="mini-card">
+              <h4>Fleet status</h4>
+              <div className="mini-big">{stats.totals.aircraft ?? 0}</div>
+              <ul>
+                <li>
+                  Available <span>{stats.totals.aircraftAvailable ?? 0}</span>
+                </li>
+                <li>
+                  In maintenance <span>{stats.totals.aircraftUnderMaintenance ?? 0}</span>
+                </li>
+              </ul>
+              <p className="mini-note">
+                From the aircraft registry. Airworthiness and maintenance decisions stay with qualified
+                personnel — this card only reports status.
+              </p>
+            </div>
+            {employeesVisible && (
+              <div className="mini-card">
+                <h4>Crew &amp; staff</h4>
+                <div className="mini-big">{employees.length}</div>
+                <ul>
+                  <li>
+                    Active <span>{employees.filter((e) => e.status === "ACTIVE").length}</span>
+                  </li>
+                  <li>
+                    On leave <span>{employees.filter((e) => e.status === "ON_LEAVE").length}</span>
+                  </li>
+                </ul>
+                <p className="mini-note">Staff accounts by status — the full roster is in the Staff section below.</p>
+              </div>
+            )}
+          </div>
         </>
       )}
 
       {flights.length > 0 && (
-        <section className="table-wrap">
+        <section className="table-wrap" id="flights">
           <h3>Flights ({flights.length})</h3>
           <table className="data">
             <thead>
@@ -590,18 +826,24 @@ export default function AdminPage() {
 
       {stats && (
         <>
-          <OpsSections flights={flights} airports={airports} onChanged={() => void load()} />
+          <div id="operations">
+            <OpsSections flights={flights} airports={airports} onChanged={() => void load()} />
+          </div>
 
           {/* Phase 6: finance (Module J) — self-gating on finance:read. */}
-          <FinanceSection />
+          <div id="finance">
+            <FinanceSection />
+          </div>
 
           {/* Phase 8: analytics & reports (Module M) — self-gating on reports:read. */}
-          <AnalyticsSection />
+          <div id="analytics">
+            <AnalyticsSection />
+          </div>
         </>
       )}
 
       {bookings.length > 0 && (
-        <section className="table-wrap">
+        <section className="table-wrap" id="bookings">
           <h3>Latest bookings ({bookings.length})</h3>
           <table className="data">
             <thead>
@@ -653,7 +895,7 @@ export default function AdminPage() {
       )}
 
       {employeesVisible && (
-        <section className="table-wrap">
+        <section className="table-wrap" id="staff">
           <h3>Staff / employees ({employees.length})</h3>
           {empNotice && (
             <div className="notice notice-sky" style={{ margin: "0 1.2rem 1rem" }}>{empNotice}</div>
@@ -852,7 +1094,7 @@ export default function AdminPage() {
       )}
 
       {passengers.length > 0 && (
-        <section className="table-wrap">
+        <section className="table-wrap" id="passengers">
           <h3>Passengers ({passengers.length})</h3>
           <table className="data">
             <thead>
@@ -1054,7 +1296,7 @@ export default function AdminPage() {
       )}
 
       {supportVisible && (
-        <section className="table-wrap">
+        <section className="table-wrap" id="support">
           <h3>Support queue ({supportTickets.length})</h3>
           {supportError && (
             <div style={{ padding: "0 1.2rem" }}>
@@ -1157,7 +1399,7 @@ export default function AdminPage() {
       )}
 
       {supportVisible && (
-        <section className="table-wrap">
+        <section className="table-wrap" id="notifications">
           <h3>Notification delivery log ({deliveryLog.length})</h3>
           <div style={{ padding: "0 1.2rem 0.8rem", display: "flex", gap: "0.6rem", alignItems: "center", flexWrap: "wrap" }}>
             <button type="button" className="btn btn-ghost btn-sm" onClick={() => void runCheckInDispatch()}>
@@ -1220,7 +1462,7 @@ export default function AdminPage() {
       )}
 
       {auditLogs.length > 0 && (
-        <section className="table-wrap">
+        <section className="table-wrap" id="audit">
           <h3>Audit log ({auditLogs.length})</h3>
           <table className="data">
             <thead>

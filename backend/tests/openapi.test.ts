@@ -17,6 +17,7 @@ const EXPECTED_PATHS: Record<string, string[]> = {
   "/api/auth/me": ["get", "patch"],
   "/api/auth/bookings": ["get"],
   "/api/flights/search": ["get"],
+  "/api/flights/board": ["get"],
   "/api/flights/{id}": ["get"],
   "/api/flights/{id}/seats": ["get"],
   "/api/bookings": ["post"],
