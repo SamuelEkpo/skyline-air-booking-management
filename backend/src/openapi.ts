@@ -414,12 +414,12 @@ export const ROUTES: RouteDoc[] = [
   },
   {
     method: "post", path: "/api/payments/webhook/flutterwave", tag: "Payments",
-    summary: "Flutterwave webhook receiver (Skyline's active provider, Samuel 2026-12-04). The verif-hash header is compared in constant time against the server's FLUTTERWAVE_WEBHOOK_SECRET before anything is read (Flutterwave's documented scheme — the body is not HMAC-signed); charge.completed with data.status 'successful' applies the verified payment through the same idempotent funnel as every provider (replays are no-ops, amount/currency mismatch applies nothing), and a 'failed' charge closes a pending payment as FAILED. Authentic events always get 200, including deliberately-unapplied ones.",
+    summary: "Flutterwave webhook receiver (Skyline's active provider, Samuel 2026-12-04). Authentication is verified before anything is read, under whichever scheme the delivery uses: the v3 verif-hash header compared in constant time against the server's FLUTTERWAVE_WEBHOOK_SECRET, or the v4 flutterwave-signature header (base64 HMAC-SHA256 of the raw body, same secret; a present signature never falls back to verif-hash). Both envelope shapes are normalised (event name in 'event' or 'type', reference in data.tx_ref or data.reference, status compared case-insensitively, id-only deliveries resolved via the provider's verify-by-id record); charge.completed with a successful status applies the verified payment through the same idempotent funnel as every provider (replays are no-ops, amount/currency mismatch applies nothing), and a 'failed' charge closes a pending payment as FAILED. Authentic events always get 200, including deliberately-unapplied ones.",
     requestBody: { required: true, content: { "application/json": { schema: { type: "object" } } } },
     responses: {
       "200": json({ type: "object", properties: { received: { type: "boolean" }, applied: { type: "boolean" } } }),
       "400": errorResponse("Body was not valid JSON"),
-      "401": errorResponse("Webhook verif-hash did not verify"),
+      "401": errorResponse("Webhook authentication did not verify"),
     },
   },
   {

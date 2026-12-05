@@ -88,6 +88,15 @@ export interface PaymentProvider {
   verify(providerReference: string): Promise<VerifyResult>;
   refund(input: RefundInput): Promise<RefundResult>;
   verifyWebhookSignature(rawBody: Buffer, signature: string | undefined): boolean;
+  // Optional: providers whose webhook deliveries may instead (or
+  // also) authenticate by signing the raw body — Flutterwave's v4
+  // "flutterwave-signature" header (base64 HMAC-SHA256 of the raw
+  // body, keyed with the webhook secret hash).
+  verifyWebhookBodySignature?(rawBody: Buffer, signature: string | undefined): boolean;
+  // Optional: verify a transaction by the provider's own transaction
+  // id rather than by our reference — the fallback for webhook
+  // deliveries that carry only the provider's id.
+  verifyByTransactionId?(transactionId: string): Promise<VerifyResult & { txRef: string | null }>;
 }
 
 export class ProviderNotConfiguredError extends Error {
@@ -272,12 +281,23 @@ export class PaystackProvider implements PaymentProvider {
 // settle asynchronously at Flutterwave; a "completed" response is
 // final, anything else in flight reports PENDING.
 //
-// Webhooks: Flutterwave's documented scheme is NOT an HMAC of the
-// body. The dashboard is configured with a secret hash, and every
-// webhook arrives with a "verif-hash" header whose value must equal
-// that secret hash (FLUTTERWAVE_WEBHOOK_SECRET). Verification is
-// therefore a constant-time equality check of the header against
-// the configured value — the raw body plays no part in it.
+// Webhooks: TWO authentication schemes exist, and which one a
+// delivery uses depends on the account's API version. Under v3 the
+// scheme is NOT an HMAC of the body: the dashboard is configured
+// with a secret hash, and every webhook arrives with a "verif-hash"
+// header whose value must equal that secret hash
+// (FLUTTERWAVE_WEBHOOK_SECRET) — a constant-time equality check;
+// the raw body plays no part in it. Under v4 the delivery instead
+// carries a "flutterwave-signature" header: the base64 HMAC-SHA256
+// of the raw body, keyed with the same secret hash (Flutterwave's
+// framework examples also describe accounts whose signature header
+// carries the secret hash itself, verif-hash style — both forms
+// are accepted, at the same strength as the v3 check). The webhook
+// handler tries the signature scheme when the header is present
+// and never falls back to verif-hash after a failed signature
+// check. The v4 envelope also differs in shape: the event name
+// sits in "type" rather than "event", and data.status values are
+// uppercase ("SUCCESSFUL") — the handler normalises both.
 // ---------------------------------------------------------------------------
 
 export interface FlutterwaveOptions {
@@ -370,9 +390,13 @@ export class FlutterwaveProvider implements PaymentProvider {
     return Array.isArray(data) ? data[data.length - 1] : data;
   }
 
-  async verify(providerReference: string): Promise<VerifyResult> {
-    const tx = await this.fetchTransaction(providerReference);
-    const status = String(tx?.status ?? "");
+  // The honesty mapping shared by both verify routes: only a
+  // "successful" charge (any casing — v4 responses uppercase it)
+  // whose charged_amount did not settle below the amount set is
+  // PAID. Amounts are already major units at Flutterwave.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private outcomeFromTx(tx: any): VerifyResult {
+    const status = String(tx?.status ?? "").toLowerCase();
     let outcome: VerifyOutcome = status === "successful" ? "PAID" : status === "failed" ? "FAILED" : "PENDING";
     const amount = roundMoney(Number(tx?.amount ?? 0)); // already major units
     if (outcome === "PAID" && tx?.charged_amount !== undefined && tx?.charged_amount !== null) {
@@ -384,6 +408,24 @@ export class FlutterwaveProvider implements PaymentProvider {
       outcome,
       amount,
       currency: String(tx?.currency ?? ""),
+    };
+  }
+
+  async verify(providerReference: string): Promise<VerifyResult> {
+    return this.outcomeFromTx(await this.fetchTransaction(providerReference));
+  }
+
+  // Verify by Flutterwave's own transaction id (GET
+  // /transactions/{id}/verify) — the fallback for webhook
+  // deliveries that carry only the provider's id. Returns the
+  // verified outcome plus the transaction's tx_ref, so the caller
+  // can find the payment the event belongs to from the provider's
+  // own record rather than from anything the webhook body claimed.
+  async verifyByTransactionId(transactionId: string): Promise<VerifyResult & { txRef: string | null }> {
+    const tx = await this.call(`/transactions/${encodeURIComponent(transactionId)}/verify`, { method: "GET" });
+    return {
+      ...this.outcomeFromTx(tx),
+      txRef: typeof tx?.tx_ref === "string" ? tx.tx_ref : null,
     };
   }
 
@@ -415,6 +457,29 @@ export class FlutterwaveProvider implements PaymentProvider {
     const expectedHash = this.webhookHash();
     if (!expectedHash || !signature) return false;
     const a = Buffer.from(expectedHash);
+    const b = Buffer.from(signature);
+    return a.length === b.length && timingSafeEqual(a, b);
+  }
+
+  verifyWebhookBodySignature(rawBody: Buffer, signature: string | undefined): boolean {
+    // Flutterwave's v4 scheme: the "flutterwave-signature" header
+    // carries the base64 HMAC-SHA256 of the raw body, keyed with
+    // the webhook secret hash. Flutterwave's own framework examples
+    // also describe accounts whose signature header carries the
+    // secret hash itself (the v3 check under a different header
+    // name); both forms are accepted — the second is exactly as
+    // strong as the verif-hash check this provider already trusts.
+    const secret = this.webhookHash();
+    if (!secret || !signature) return false;
+    let given: Buffer;
+    try {
+      given = Buffer.from(signature, "base64");
+    } catch {
+      return false;
+    }
+    const expected = createHmac("sha256", secret).update(rawBody).digest();
+    if (given.length === expected.length && timingSafeEqual(given, expected)) return true;
+    const a = Buffer.from(secret);
     const b = Buffer.from(signature);
     return a.length === b.length && timingSafeEqual(a, b);
   }

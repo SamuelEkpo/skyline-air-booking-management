@@ -1,6 +1,7 @@
 import "./phase4-env"; // must stay first: raises the booking rate limit before src/app loads
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import request from "supertest";
+import { createHmac } from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { app } from "../src/app";
@@ -154,6 +155,12 @@ function startStubFlutterwave() {
       }
       if (req.method === "GET" && url.pathname === "/transactions/verify_by_reference") {
         const charge = charges.get(url.searchParams.get("tx_ref") ?? "");
+        if (!charge) return send(404, { status: "error", message: "Transaction not found", data: null });
+        return send(200, { status: "success", message: "Transaction fetched successfully", data: charge });
+      }
+      const verifyIdMatch = url.pathname.match(/^\/transactions\/(\d+)\/verify$/);
+      if (req.method === "GET" && verifyIdMatch) {
+        const charge = [...charges.values()].find((c) => c.id === Number(verifyIdMatch[1]));
         if (!charge) return send(404, { status: "error", message: "Transaction not found", data: null });
         return send(200, { status: "success", message: "Transaction fetched successfully", data: charge });
       }
@@ -419,6 +426,175 @@ describe("Flutterwave flow (local stub gateway)", () => {
       expect(res.body.mismatch).toBe(true);
       const state = await request(app).get(`/api/bookings/${booking.reference}/payment`);
       expect(state.body.payment.status).toBe("PENDING");
+    } finally {
+      await gw.close();
+    }
+  });
+});
+
+// --- Webhook: the delivery formats Flutterwave's current platform sends -----
+// Regression suite for the 2026-12-05 production incident: both real
+// test payments' webhooks were DELIVERED and answered HTTP 200, yet
+// the bookings never flipped — the handler only recognised the
+// original v3 envelope (event name under "event", lowercase
+// data.status, verif-hash header). Flutterwave's current platform
+// also delivers a v4 envelope: the event name under "type", an
+// HMAC "flutterwave-signature" header instead of (or alongside)
+// verif-hash, and uppercase data.status values. Each test below
+// reproduces one delivered shape; against the pre-fix handler the
+// first three returned 200 {ignored:true} (or 401) and applied
+// nothing — exactly the production symptom.
+
+describe("Flutterwave webhook (current delivery formats)", () => {
+  async function paidSetup(gw: Awaited<ReturnType<typeof useStubGateway>>) {
+    const flight = await createFlight({ price: 46500 });
+    const booking = await book(flight.id);
+    const pay = await request(app).post(`/api/bookings/${booking.reference}/pay`).send({});
+    expect(pay.status).toBe(200);
+    const txRef: string = pay.body.payment.providerReference;
+    return { booking, txRef };
+  }
+
+  it("v4 envelope: type + flutterwave-signature HMAC + uppercase status pays the booking; replay is a no-op", async () => {
+    const gw = await useStubGateway();
+    try {
+      const { booking, txRef } = await paidSetup(gw);
+      const body = JSON.stringify({
+        webhook_id: "wbk_test123",
+        timestamp: 1739877172874,
+        type: "charge.completed",
+        data: { id: 5001, tx_ref: txRef, status: "SUCCESSFUL", amount: 46500, charged_amount: 46500, currency: "NGN" },
+      });
+      const signature = createHmac("sha256", TEST_FW_HASH).update(body).digest("base64");
+      const sendHook = (sig: string) =>
+        request(app)
+          .post("/api/payments/webhook/flutterwave")
+          .set("flutterwave-signature", sig)
+          .set("Content-Type", "application/json")
+          .send(body);
+
+      const good = await sendHook(signature);
+      expect(good.status).toBe(200);
+      expect(good.body.applied).toBe(true);
+      const state = await request(app).get(`/api/bookings/${booking.reference}/payment`);
+      expect(state.body.payment.status).toBe("PAID");
+
+      const replay = await sendHook(signature);
+      expect(replay.status).toBe(200);
+      expect(replay.body.applied).toBe(false);
+      expect(replay.body.duplicate).toBe(true);
+    } finally {
+      await gw.close();
+    }
+  });
+
+  it("v4 envelope authenticated by verif-hash (event name under type, uppercase status) pays the booking", async () => {
+    const gw = await useStubGateway();
+    try {
+      const { booking, txRef } = await paidSetup(gw);
+      const payload = {
+        webhook_id: "wbk_test456",
+        timestamp: 1739877172874,
+        type: "charge.completed",
+        data: { id: 5001, tx_ref: txRef, status: "SUCCESSFUL", amount: 46500, charged_amount: 46500, currency: "NGN" },
+      };
+      const res = await request(app)
+        .post("/api/payments/webhook/flutterwave")
+        .set("verif-hash", TEST_FW_HASH)
+        .set("Content-Type", "application/json")
+        .send(JSON.stringify(payload));
+      expect(res.status).toBe(200);
+      expect(res.body.applied).toBe(true);
+      const state = await request(app).get(`/api/bookings/${booking.reference}/payment`);
+      expect(state.body.payment.status).toBe("PAID");
+    } finally {
+      await gw.close();
+    }
+  });
+
+  it("v3 envelope with an uppercase data.status pays the booking", async () => {
+    const gw = await useStubGateway();
+    try {
+      const { booking, txRef } = await paidSetup(gw);
+      const payload = {
+        event: "charge.completed",
+        data: { id: 5001, tx_ref: txRef, status: "SUCCESSFUL", amount: 46500, charged_amount: 46500, currency: "NGN" },
+      };
+      const res = await request(app)
+        .post("/api/payments/webhook/flutterwave")
+        .set("verif-hash", TEST_FW_HASH)
+        .set("Content-Type", "application/json")
+        .send(JSON.stringify(payload));
+      expect(res.status).toBe(200);
+      expect(res.body.applied).toBe(true);
+      const state = await request(app).get(`/api/bookings/${booking.reference}/payment`);
+      expect(state.body.payment.status).toBe("PAID");
+    } finally {
+      await gw.close();
+    }
+  });
+
+  it("a bad flutterwave-signature is rejected (no fallback to verif-hash) and changes nothing", async () => {
+    const gw = await useStubGateway();
+    try {
+      const { booking, txRef } = await paidSetup(gw);
+      const body = JSON.stringify({
+        type: "charge.completed",
+        data: { id: 5001, tx_ref: txRef, status: "SUCCESSFUL", amount: 46500, currency: "NGN" },
+      });
+      const res = await request(app)
+        .post("/api/payments/webhook/flutterwave")
+        .set("flutterwave-signature", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+        .set("verif-hash", TEST_FW_HASH) // even a valid verif-hash must not rescue a bad signature
+        .set("Content-Type", "application/json")
+        .send(body);
+      expect(res.status).toBe(401);
+      const state = await request(app).get(`/api/bookings/${booking.reference}/payment`);
+      expect(state.body.payment.status).toBe("PENDING");
+    } finally {
+      await gw.close();
+    }
+  });
+
+  it("an authentic webhook for an unknown tx_ref is a 200 no-op", async () => {
+    const gw = await useStubGateway();
+    try {
+      const payload = {
+        event: "charge.completed",
+        data: { id: 999999, tx_ref: "skyline_no_such_payment_00000000", status: "successful", amount: 46500, currency: "NGN" },
+      };
+      const res = await request(app)
+        .post("/api/payments/webhook/flutterwave")
+        .set("verif-hash", TEST_FW_HASH)
+        .set("Content-Type", "application/json")
+        .send(JSON.stringify(payload));
+      expect(res.status).toBe(200);
+      expect(res.body.applied).toBe(false);
+    } finally {
+      await gw.close();
+    }
+  });
+
+  it("charge.completed carrying only the transaction id is applied via server-side verify-by-id", async () => {
+    const gw = await useStubGateway();
+    try {
+      const { booking, txRef } = await paidSetup(gw);
+      const charge = gw.charges.get(txRef)!;
+      charge.status = "successful"; // the gateway's own record: the source of truth
+      const payload = {
+        type: "charge.completed",
+        // No tx_ref / reference in the body — only Flutterwave's id.
+        data: { id: charge.id, status: "SUCCESSFUL" },
+      };
+      const res = await request(app)
+        .post("/api/payments/webhook/flutterwave")
+        .set("verif-hash", TEST_FW_HASH)
+        .set("Content-Type", "application/json")
+        .send(JSON.stringify(payload));
+      expect(res.status).toBe(200);
+      expect(res.body.applied).toBe(true);
+      const state = await request(app).get(`/api/bookings/${booking.reference}/payment`);
+      expect(state.body.payment.status).toBe("PAID");
     } finally {
       await gw.close();
     }

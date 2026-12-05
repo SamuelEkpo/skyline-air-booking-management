@@ -1929,64 +1929,131 @@ app.post("/api/payments/webhook/paystack", async (req: Request, res: Response) =
 });
 
 // Flutterwave webhook (Skyline's active provider, Samuel 2026-12-04).
-// Flutterwave authenticates webhooks with the "verif-hash" header:
-// its value must equal the secret hash configured in the Flutterwave
-// dashboard (FLUTTERWAVE_WEBHOOK_SECRET). Flutterwave does not HMAC
-// the body under this scheme, so the header comparison IS the
-// verification (see FlutterwaveProvider.verifyWebhookSignature).
-// charge.completed events carry the charge in data: status
-// "successful" completes the payment through the same idempotent
-// applyVerifiedPayment funnel, keyed by the tx_ref stored as the
-// payment's providerReference; a "failed" charge closes a
-// still-PENDING payment as FAILED so the customer can retry.
-// Everything else is acknowledged. Flutterwave refund webhook
-// events are NOT handled here: their payload shape could not be
-// confirmed against Flutterwave's documentation when this was
-// written, so refunds settle through the provider refund call
+//
+// Authentication — TWO schemes, by account API version (see
+// FlutterwaveProvider): v3 deliveries carry a "verif-hash" header
+// whose value must equal the secret hash configured in the
+// Flutterwave dashboard (FLUTTERWAVE_WEBHOOK_SECRET); v4 deliveries
+// carry a "flutterwave-signature" header instead (base64
+// HMAC-SHA256 of the raw body, same secret). When the signature
+// header is present it is the ONLY check — a failed signature never
+// falls back to verif-hash.
+//
+// Envelope — the shapes differ by version too, and the handler
+// normalises them: the event name sits in "event" (v3) or "type"
+// (v4); the charge reference in data.tx_ref (v3) or data.reference
+// (v4); data.status is lowercase under v3 and uppercase under v4,
+// so it is compared case-insensitively. A delivery carrying only
+// Flutterwave's transaction id is resolved through the provider's
+// own verify-by-id record before anything is applied.
+//
+// HISTORY (2026-12-05): the first two live test payments' webhooks
+// were delivered and answered 200, yet neither booking flipped —
+// the deliveries used the current envelope (event name in "type",
+// uppercase status), which the original handler did not recognise,
+// so both fell through to the silent {ignored:true} branch and only
+// the /pay/verify path applied them. Every branch below now logs
+// (scheme, event, reference, status, outcome — never secrets or
+// header values) so a future delivery is diagnosable from the
+// server log alone.
+//
+// charge.completed completes the payment through the same
+// idempotent applyVerifiedPayment funnel, keyed by the tx_ref
+// stored as the payment's providerReference; a "failed" charge
+// closes a still-PENDING payment as FAILED so the customer can
+// retry. Everything else is acknowledged. Flutterwave refund
+// webhook events are NOT handled here: their payload shape could
+// not be confirmed against Flutterwave's documentation when this
+// was written, so refunds settle through the provider refund call
 // itself rather than a guessed webhook contract.
 app.post("/api/payments/webhook/flutterwave", async (req: Request, res: Response) => {
   const provider = providerForPayment({ provider: "FLUTTERWAVE" });
   const rawBody: Buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.from("");
+  const log = (msg: string) => console.log(`[payments/flutterwave-webhook] ${msg}`);
+
+  // Authenticate first, under whichever scheme the delivery uses.
+  const signature = req.header("flutterwave-signature");
   const verifHash = req.header("verif-hash");
-  if (!provider.verifyWebhookSignature(rawBody, verifHash)) {
-    return error(res, 401, "INVALID_WEBHOOK_SIGNATURE", "The webhook verif-hash did not verify.");
+  let scheme: "v4-signature" | "v3-verif-hash" | null = null;
+  if (signature) {
+    if (provider.verifyWebhookBodySignature?.(rawBody, signature)) scheme = "v4-signature";
+  } else if (provider.verifyWebhookSignature(rawBody, verifHash)) {
+    scheme = "v3-verif-hash";
+  }
+  if (!scheme) {
+    log(`rejected: authentication failed (signature header ${signature ? "present" : "absent"}, verif-hash header ${verifHash ? "present" : "absent"})`);
+    return error(res, 401, "INVALID_WEBHOOK_SIGNATURE", "The webhook authentication did not verify.");
   }
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let event: any;
   try {
     event = JSON.parse(rawBody.toString("utf8"));
   } catch {
+    log(`rejected: body was not valid JSON (scheme ${scheme})`);
     return error(res, 400, "INVALID_WEBHOOK_BODY", "The webhook body was not valid JSON.");
   }
   const data = event?.data ?? {};
+  const eventName = typeof event?.event === "string" ? event.event : typeof event?.type === "string" ? event.type : null;
+  const txRef =
+    typeof data.tx_ref === "string" ? data.tx_ref : typeof data.reference === "string" ? data.reference : null;
+  const status = typeof data.status === "string" ? data.status.toLowerCase() : "";
+  log(
+    `received: scheme=${scheme} event=${eventName ?? "(none)"} txRef=${txRef ?? "(none)"} status=${status || "(none)"} dataKeys=${Object.keys(data).join(",") || "(none)"}`,
+  );
 
-  if (event?.event === "charge.completed") {
-    const txRef = typeof data.tx_ref === "string" ? data.tx_ref : null;
-    const payment = txRef ? await prisma.payment.findUnique({ where: { providerReference: txRef } }) : null;
+  if (eventName === "charge.completed") {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let payment: any = txRef ? await prisma.payment.findUnique({ where: { providerReference: txRef } }) : null;
+    // A delivery carrying only Flutterwave's transaction id: ask
+    // the provider for the transaction and take the reference (and
+    // the outcome) from ITS record, never from the body's claims.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let verifiedById: any = null;
+    if (!payment && data.id !== undefined && data.id !== null && provider.verifyByTransactionId) {
+      try {
+        const verified = await provider.verifyByTransactionId(String(data.id));
+        if (verified.txRef) {
+          payment = await prisma.payment.findUnique({ where: { providerReference: verified.txRef } });
+          if (payment) verifiedById = verified;
+        }
+      } catch (e) {
+        log(`verify-by-id failed for transaction ${String(data.id)}: ${e instanceof Error ? e.message : "unknown error"}`);
+      }
+    }
     if (!payment) {
+      log(`not applied: no payment matches txRef=${txRef ?? "(none)"} (transaction id ${data.id ?? "(none)"})`);
       await recordAudit({
         actor: "system:payment-webhook",
         action: "payments.webhook_unmatched",
         entity: "Payment",
-        metadata: { reference: txRef, event: event.event, provider: "FLUTTERWAVE" },
+        metadata: { reference: txRef, event: eventName, provider: "FLUTTERWAVE" },
       });
       return res.json({ received: true, applied: false, reason: "unknown tx_ref" });
     }
-    if (data.status === "successful") {
+    if (verifiedById) {
+      const result = await applyVerifiedPayment(payment, verifiedById, "webhook");
+      log(`verify-by-id outcome: applied=${result.applied} duplicate=${result.duplicate ?? false} mismatch=${result.mismatch ?? false} paymentStatus=${result.status}`);
+      return res.json({ received: true, applied: result.applied, duplicate: result.duplicate ?? false, mismatch: result.mismatch ?? false });
+    }
+    if (status === "successful") {
       const result = await applyVerifiedPayment(
         payment,
         { outcome: "PAID", amount: roundMoney(Number(data.amount ?? 0)), currency: String(data.currency ?? "") },
         "webhook",
       );
+      log(`charge successful: applied=${result.applied} duplicate=${result.duplicate ?? false} mismatch=${result.mismatch ?? false} paymentStatus=${result.status}`);
       return res.json({ received: true, applied: result.applied, duplicate: result.duplicate ?? false, mismatch: result.mismatch ?? false });
     }
-    if (data.status === "failed") {
+    if (status === "failed") {
       const failed = await applyVerifiedPayment(payment, { outcome: "FAILED", amount: 0, currency: "" }, "webhook");
+      log(`charge failed: applied=${failed.applied} duplicate=${failed.duplicate ?? false} paymentStatus=${failed.status}`);
       return res.json({ received: true, applied: failed.applied, duplicate: failed.duplicate ?? false });
     }
+    log(`not applied: unrecognised charge status "${status || "(missing)"}" for txRef=${txRef ?? "(none)"}`);
     return res.json({ received: true, ignored: true });
   }
 
+  log(`ignored: event ${eventName ?? "(none)"} is not handled`);
   return res.json({ received: true, ignored: true });
 });
 
