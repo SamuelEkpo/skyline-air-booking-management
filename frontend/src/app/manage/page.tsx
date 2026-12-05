@@ -22,6 +22,15 @@ import {
 } from "../../lib/api";
 import { useEffect } from "react";
 
+// Where payNow() leaves the booking reference just before redirecting
+// to the provider's hosted checkout. The gateway's return URL carries
+// only the gateway's own params (Flutterwave: status / tx_ref /
+// transaction_id) — never our booking reference — so the stash is how
+// the return page knows which booking to reconcile. sessionStorage
+// (not localStorage): the stash belongs to this tab's checkout
+// session and dies with it.
+const PAY_RETURN_REF_KEY = "skyline.pendingPaymentRef";
+
 // Phase 5 — per-traveller boarding pass. The QR image is a real,
 // scannable code rendered server-side from the pass's signed
 // verification payload (see /api/bookings/:ref/passengers/:id/
@@ -118,6 +127,12 @@ export default function ManagePage() {
   const [booking, setBooking] = useState<Booking | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirmingCancel, setConfirmingCancel] = useState(false);
+  // Payment-return reconciliation: `confirming` while the backend is
+  // asking the provider what actually happened; `awaitingRefAfterReturn`
+  // when the customer came back from a gateway but we don't know which
+  // booking (no ?ref= and no stash) — the next lookup then verifies.
+  const [confirming, setConfirming] = useState(false);
+  const [awaitingRefAfterReturn, setAwaitingRefAfterReturn] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -133,16 +148,61 @@ export default function ManagePage() {
 
   useEffect(() => {
     fetchAirports().then(setAirports);
+    const params = new URLSearchParams(window.location.search);
     // Deep link from My bookings: /manage?ref=SKY-XXXXXX
-    const ref = new URLSearchParams(window.location.search).get("ref");
-    if (ref) {
-      setReference(ref.toUpperCase());
-      void doLookup(ref);
+    const refParam = params.get("ref");
+    // A return from a hosted checkout carries the gateway's own params
+    // (Flutterwave: status/tx_ref/transaction_id; Paystack: trxref).
+    // Their presence — never their values — is the signal to reconcile:
+    // the booking is only marked paid when the backend's verify call
+    // gets provider evidence, so a "successful" in the URL is treated
+    // as a claim to check, not a fact.
+    const returnedFromGateway = Boolean(
+      params.get("tx_ref") || params.get("transaction_id") || params.get("trxref"),
+    );
+    let stashed: string | null = null;
+    try {
+      stashed = window.sessionStorage.getItem(PAY_RETURN_REF_KEY);
+    } catch {
+      /* storage unavailable — the reference is asked for instead */
+    }
+    const knownRef = refParam ?? (returnedFromGateway ? stashed : null);
+    if (returnedFromGateway) {
+      // Consume the gateway params exactly once: strip them (keeping
+      // ?ref=) so a refresh or a later unrelated lookup on this page
+      // doesn't re-trigger verification, and drop the spent stash.
+      const clean = new URLSearchParams(params);
+      for (const key of ["status", "tx_ref", "transaction_id", "trxref", "reference"]) {
+        clean.delete(key);
+      }
+      const qs = clean.toString();
+      window.history.replaceState(null, "", qs ? `/manage?${qs}` : "/manage");
+      try {
+        window.sessionStorage.removeItem(PAY_RETURN_REF_KEY);
+      } catch {
+        /* ignore */
+      }
+    }
+    if (knownRef) {
+      setReference(knownRef.toUpperCase());
+      if (returnedFromGateway) {
+        void confirmPaymentFor(knownRef);
+      } else {
+        void doLookup(knownRef);
+      }
+    } else if (returnedFromGateway) {
+      // Back from the gateway but the booking is unknown (e.g. the
+      // checkout opened in another tab or browser): the next lookup
+      // the customer submits verifies as part of retrieving.
+      setAwaitingRefAfterReturn(true);
+      setNotice(
+        "Welcome back from the payment page. Enter your booking reference above and we'll confirm your payment with the provider straight away — a booking is only marked paid when the provider confirms it.",
+      );
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  async function doLookup(refValue: string) {
+  async function doLookup(refValue: string): Promise<Booking | null> {
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -151,8 +211,10 @@ export default function ManagePage() {
     try {
       const data = await api<Booking>(`/api/bookings/${encodeURIComponent(refValue.trim().toUpperCase())}`);
       setBooking(data);
+      return data;
     } catch (err) {
       setError(err instanceof Error ? err.message : "We couldn't find that booking.");
+      return null;
     } finally {
       setBusy(false);
     }
@@ -160,7 +222,12 @@ export default function ManagePage() {
 
   async function lookup(e: React.FormEvent) {
     e.preventDefault();
-    await doLookup(reference);
+    if (awaitingRefAfterReturn) {
+      setAwaitingRefAfterReturn(false);
+      await confirmPaymentFor(reference);
+    } else {
+      await doLookup(reference);
+    }
   }
 
   async function checkIn() {
@@ -201,7 +268,7 @@ export default function ManagePage() {
   }
 
   // Phase 6 — payment actions. "Pay now" asks the backend to start
-  // (or resume) the provider checkout: with Paystack configured it
+  // (or resume) the provider checkout: with a gateway configured it
   // redirects to the hosted checkout page; under the stub provider
   // the backend honestly reports that nothing is collected. "Check
   // status" is the server-side verify — the booking is only marked
@@ -216,6 +283,16 @@ export default function ManagePage() {
         { method: "POST" },
       );
       if (data.authorizationUrl) {
+        // The gateway returns the customer to /manage with only its
+        // own params — no booking reference — so leave ours behind
+        // for the return page to reconcile against (see the mount
+        // effect). If storage is unavailable the return page simply
+        // asks for the reference and verifies on lookup instead.
+        try {
+          window.sessionStorage.setItem(PAY_RETURN_REF_KEY, booking.reference);
+        } catch {
+          /* storage unavailable */
+        }
         window.location.assign(data.authorizationUrl);
         return;
       }
@@ -228,18 +305,29 @@ export default function ManagePage() {
     }
   }
 
+  // Ask the backend to verify a booking's payment with the provider,
+  // then re-read the booking so everything on screen is the backend's
+  // state. Returns the backend-reported payment status (or null).
+  // The verify endpoint is idempotent and applies a payment only on
+  // genuine provider evidence (exact amount/currency match) — the
+  // redirect params that brought the customer back are never trusted.
+  async function verifyAndRefresh(refValue: string): Promise<string | null> {
+    const result = await api<{ payment: { status: string } | null }>(
+      `/api/bookings/${encodeURIComponent(refValue)}/pay/verify`,
+      { method: "POST" },
+    );
+    await doLookup(refValue);
+    return result.payment?.status ?? null;
+  }
+
   async function verifyPayment() {
     if (!booking) return;
     setBusy(true);
     setError(null);
     try {
-      const data = await api<{ payment: { status: string } | null }>(
-        `/api/bookings/${booking.reference}/pay/verify`,
-        { method: "POST" },
-      );
-      await doLookup(booking.reference);
+      const status = await verifyAndRefresh(booking.reference);
       setNotice(
-        data.payment?.status === "PAID"
+        status === "PAID"
           ? "Payment confirmed by the provider — your tickets are now valid for travel."
           : "The provider has not confirmed a payment for this booking yet.",
       );
@@ -247,6 +335,44 @@ export default function ManagePage() {
       setError(err instanceof Error ? err.message : "Payment status could not be verified.");
     } finally {
       setBusy(false);
+    }
+  }
+
+  // Return-from-checkout reconciliation: load the booking, and if its
+  // payment is still unconfirmed but a gateway transaction exists,
+  // verify it with the provider right away. Whatever the backend then
+  // reports is what the customer sees — PAID is announced only when
+  // the backend says PAID; a still-PENDING payment is stated plainly,
+  // with the check-status button below as the way to check again.
+  async function confirmPaymentFor(refValue: string) {
+    setConfirming(true);
+    setError(null);
+    try {
+      const data = await doLookup(refValue);
+      if (!data) return; // the lookup already surfaced the error
+      if (data.payment?.status === "PAID") {
+        // Already reconciled (e.g. the webhook landed first).
+        setNotice("Payment confirmed by the provider — your tickets are now valid for travel.");
+        return;
+      }
+      const p = data.payment;
+      if (
+        p &&
+        (p.status === "PENDING" || p.status === "FAILED") &&
+        p.provider !== "STUB" &&
+        p.providerReference
+      ) {
+        const status = await verifyAndRefresh(data.reference);
+        setNotice(
+          status === "PAID"
+            ? "Payment confirmed by the provider — your tickets are now valid for travel."
+            : "We've checked with the provider: this payment has not been confirmed yet. If you've just paid, give it a moment, then use “I have paid — check status” below to check again.",
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Payment status could not be verified.");
+    } finally {
+      setConfirming(false);
     }
   }
 
@@ -379,6 +505,11 @@ export default function ManagePage() {
       </form>
 
       {error && <div className="error-box">{error}</div>}
+      {confirming && (
+        <div className="notice notice-sky" role="status">
+          <span className="spinner" /> Confirming your payment with the provider…
+        </div>
+      )}
       {notice && (
         <div className="notice notice-sky" role="status">
           {notice}
@@ -449,10 +580,10 @@ export default function ManagePage() {
                   {booking.payment.status}{" "}
                   {booking.payment.collected ? (
                     <span className="badge badge-green">Paid via {booking.payment.provider}</span>
-                  ) : booking.payment.provider === "PAYSTACK" ? (
-                    <span className="badge badge-amber">Not paid yet</span>
-                  ) : (
+                  ) : booking.payment.provider === "STUB" ? (
                     <span className="badge badge-gold">Stub — no money collected (no gateway configured)</span>
+                  ) : (
+                    <span className="badge badge-amber">Not paid yet</span>
                   )}
                   {(booking.payment.status === "PENDING" || booking.payment.status === "FAILED") &&
                     booking.status !== "CANCELLED" && (
@@ -460,7 +591,7 @@ export default function ManagePage() {
                         <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => void payNow()}>
                           Pay now
                         </button>
-                        {booking.payment.provider === "PAYSTACK" && (
+                        {booking.payment.provider !== "STUB" && booking.payment.providerReference && (
                           <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void verifyPayment()}>
                             I have paid — check status
                           </button>
@@ -488,7 +619,7 @@ export default function ManagePage() {
                           <span className="badge badge-green">Valid for travel</span>
                         ) : (
                           <span className="badge badge-amber">
-                            {t.payment?.provider === "PAYSTACK" ? "Payment not collected yet" : "Payment not collected — stub"}
+                            {t.payment?.provider === "STUB" ? "Payment not collected — stub" : "Payment not collected yet"}
                           </span>
                         )}{" "}
                         <a className="linklike" href={ticketPdfUrl(t.ticketNumber)}>
