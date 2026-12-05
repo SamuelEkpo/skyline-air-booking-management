@@ -14,6 +14,16 @@ import {
   requireAuth,
 } from "./auth";
 import { requireAdminOrPermission, canonicalRole, hasPermission } from "./rbac";
+import {
+  providerDef,
+  providerConfig,
+  configuredProviders,
+  buildAuthorizationUrl,
+  verifyState,
+  exchangeCodeForProfile,
+  resolveOAuthAccount,
+  frontendCallbackUrl,
+} from "./oauth";
 import { recordAudit, auditActor } from "./audit";
 import {
   STAFF_ROLES,
@@ -418,6 +428,51 @@ app.post("/api/auth/login", loginLimiter, async (req: Request, res: Response) =>
   }
   const u = userJson(user);
   return res.json({ token: issueToken(u), user: u });
+});
+
+// ---------------------------------------------------------------------------
+// Social login (passenger accounts) — OAuth 2.0 authorization-code flow
+// for Google, Facebook and Microsoft (src/oauth.ts). Providers are
+// configured independently by env vars; an unconfigured provider is
+// absent from /api/auth/providers and its routes answer 404, so the
+// frontend only ever renders buttons that actually work. All callback
+// failures redirect to the frontend with one generic error code — no
+// provider detail and no account detail is exposed (no enumeration).
+// ---------------------------------------------------------------------------
+
+app.get("/api/auth/providers", (_req: Request, res: Response) => {
+  return res.json({ providers: configuredProviders() });
+});
+
+function oauthReqBase(req: Request): string {
+  return `${req.protocol}://${req.get("host") ?? ""}`;
+}
+
+app.get("/api/auth/oauth/:provider/start", loginLimiter, (req: Request, res: Response) => {
+  const def = providerDef(req.params.provider);
+  const cfg = def ? providerConfig(def) : null;
+  if (!def || !cfg) {
+    return error(res, 404, "OAUTH_NOT_CONFIGURED", "That sign-in option is not available.");
+  }
+  return res.redirect(buildAuthorizationUrl(cfg, oauthReqBase(req)));
+});
+
+app.get("/api/auth/oauth/:provider/callback", loginLimiter, async (req: Request, res: Response) => {
+  const def = providerDef(req.params.provider);
+  const cfg = def ? providerConfig(def) : null;
+  if (!def || !cfg) {
+    return error(res, 404, "OAUTH_NOT_CONFIGURED", "That sign-in option is not available.");
+  }
+  const fail = (code: string) => res.redirect(frontendCallbackUrl(`auth_error=${code}`));
+  const { code, state, error: providerError } = req.query as Record<string, string | undefined>;
+  if (providerError || !code || !state) return fail("oauth_failed");
+  const statePayload = verifyState(state, def.id);
+  if (!statePayload) return fail("oauth_failed");
+  const profile = await exchangeCodeForProfile(cfg, code, statePayload, oauthReqBase(req));
+  if (!profile) return fail("oauth_failed");
+  const result = await resolveOAuthAccount(profile);
+  if (!result.ok) return fail("oauth_failed");
+  return res.redirect(frontendCallbackUrl(`token=${encodeURIComponent(result.token)}`));
 });
 
 app.get("/api/auth/me", requireAuth, async (req: Request, res: Response) => {

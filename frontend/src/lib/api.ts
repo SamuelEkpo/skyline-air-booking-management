@@ -277,6 +277,28 @@ export type AuthUser = {
   phone?: string | null;
 };
 
+// Social sign-in (Google / Facebook / Microsoft). The backend lists
+// only the providers whose credentials are actually configured, so the
+// account page renders a button exactly when the option really works
+// — an unconfigured provider never appears. See
+// docs/social-login-setup.md.
+export type OAuthProvider = { id: "google" | "facebook" | "microsoft"; label: string };
+
+export async function fetchOAuthProviders(): Promise<OAuthProvider[]> {
+  try {
+    const res = await fetch(`${API}/api/auth/providers`);
+    if (!res.ok) return [];
+    const data = await res.json();
+    return Array.isArray(data.providers) ? data.providers : [];
+  } catch {
+    return [];
+  }
+}
+
+export function oauthStartUrl(providerId: string): string {
+  return `${API}/api/auth/oauth/${encodeURIComponent(providerId)}/start`;
+}
+
 // Phase 5: direct download URL for a ticket's PDF e-ticket.
 export function ticketPdfUrl(ticketNumber: string): string {
   return `${API}/api/tickets/${encodeURIComponent(ticketNumber)}/pdf`;

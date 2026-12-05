@@ -8,15 +8,18 @@ import {
   Booking,
   FALLBACK_AIRPORTS,
   NotificationRecord,
+  OAuthProvider,
   SUPPORT_TICKET_TYPES,
   SupportTicket,
   api,
   airportCity,
   fetchAirports,
+  fetchOAuthProviders,
   formatDate,
   formatMoney,
   formatTime,
   getToken,
+  oauthStartUrl,
   setToken,
   ticketPdfUrl,
 } from "../../lib/api";
@@ -49,9 +52,13 @@ export default function AccountPage() {
   // picks which panel the main column shows.
   const [section, setSection] = useState<"bookings" | "details" | "flight" | "inbox" | "support">("bookings");
   const [airports, setAirports] = useState<Airport[]>(FALLBACK_AIRPORTS);
+  // Social sign-in: only the providers the backend reports as
+  // configured get a button (GET /api/auth/providers).
+  const [providers, setProviders] = useState<OAuthProvider[]>([]);
 
   useEffect(() => {
     fetchAirports().then(setAirports);
+    fetchOAuthProviders().then(setProviders);
   }, []);
 
   const loadBookings = useCallback(async () => {
@@ -99,6 +106,22 @@ export default function AccountPage() {
 
   useEffect(() => {
     (async () => {
+      // Social sign-in returns here with the session token in the URL
+      // fragment (#token=…) or a generic failure flag (#auth_error=…).
+      // Consume it before anything else reads the session, then scrub
+      // the fragment from the address bar so the token is not kept in
+      // browser history.
+      if (window.location.hash.length > 1) {
+        const frag = new URLSearchParams(window.location.hash.slice(1));
+        const socialToken = frag.get("token");
+        if (socialToken) setToken(socialToken);
+        if (frag.get("auth_error")) {
+          setError("Social sign-in didn't work. Please try again, or use your email and password.");
+        }
+        if (socialToken || frag.get("auth_error")) {
+          window.history.replaceState(null, "", window.location.pathname + window.location.search);
+        }
+      }
       if (!getToken()) {
         setLoading(false);
         return;
@@ -340,6 +363,19 @@ export default function AccountPage() {
               </>
             )}
           </p>
+          {providers.length > 0 && (
+            <div className="social-auth">
+              <div className="social-divider">or continue with</div>
+              {providers.map((p) => (
+                <a key={p.id} className="btn btn-social" href={oauthStartUrl(p.id)}>
+                  <span className="social-mark" aria-hidden="true">
+                    {p.label.charAt(0)}
+                  </span>
+                  Continue with {p.label}
+                </a>
+              ))}
+            </div>
+          )}
         </form>
       </main>
     );

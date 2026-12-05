@@ -117,6 +117,31 @@ export const ROUTES: RouteDoc[] = [
     },
   },
   {
+    method: "get", path: "/api/auth/providers", tag: "Auth",
+    summary: "Social sign-in providers currently configured (Google, Facebook, Microsoft — each only when its client credentials are set; empty list when none are).",
+    responses: {
+      "200": json({
+        type: "object",
+        properties: {
+          providers: {
+            type: "array",
+            items: { type: "object", properties: { id: { type: "string" }, label: { type: "string" } } },
+          },
+        },
+      }),
+    },
+  },
+  {
+    method: "get", path: "/api/auth/oauth/{provider}/start", tag: "Auth",
+    summary: "Begin social sign-in: redirects the browser to the provider (Google, Facebook or Microsoft) with state + PKCE where supported. 404 when the provider is unknown or not configured.",
+    responses: { "302": { description: "Redirect to the provider's authorization page" }, "404": errorResponse("Provider not configured") },
+  },
+  {
+    method: "get", path: "/api/auth/oauth/{provider}/callback", tag: "Auth",
+    summary: "Social sign-in callback: verifies state, exchanges the code, finds-or-creates the passenger account by verified email and redirects to the frontend with the session token in the URL fragment (or one generic error code on any failure).",
+    responses: { "302": { description: "Redirect to the frontend account page" }, "404": errorResponse("Provider not configured") },
+  },
+  {
     method: "get", path: "/api/auth/me", tag: "Auth", summary: "Current account from the bearer token (Phase 5: includes the profile phone number)",
     security: bearer,
     responses: { "200": json({ type: "object", properties: { user: ref("User") } }), "401": errorResponse("Sign-in required") },

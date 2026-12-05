@@ -462,6 +462,51 @@ label.field textarea:focus {
 
 .btn-sm { padding: 0.45rem 0.95rem; font-size: 0.9rem; width: auto; margin-top: 0; min-height: 38px; }
 
+/* ---------- social sign-in ---------- */
+
+.social-auth { margin-top: 1.25rem; }
+
+.social-divider {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+  font-weight: 600;
+  margin-bottom: 0.9rem;
+}
+
+.social-divider::before,
+.social-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+
+.btn-social {
+  width: 100%;
+  background: var(--card);
+  color: var(--ink);
+  border: 1.5px solid var(--line);
+  margin-top: 0.6rem;
+}
+
+.btn-social:hover { transform: translateY(-2px); background: var(--sky-100); box-shadow: var(--shadow); }
+
+.btn-social .social-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--sky-100);
+  color: var(--navy-700);
+  font-size: 0.8rem;
+  font-weight: 800;
+}
+
 /* ---------- flight cards ---------- */
 
 .results-heading {
