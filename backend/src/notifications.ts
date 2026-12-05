@@ -231,8 +231,14 @@ export interface EmailSendResult {
   providerReference: string | null;
 }
 
+// The provider names recorded on delivery rows. A named union (not
+// bare string) so a new provider must be declared here deliberately,
+// and so subclass name literals ("RESEND" over "HTTP") type-check
+// against the shared supertype instead of the base class's literal.
+export type EmailProviderName = "NONE" | "HTTP" | "RESEND" | "MOCK";
+
 export interface EmailProvider {
-  readonly name: string;
+  readonly name: EmailProviderName;
   // True when this provider can actually send right now.
   isConfigured(): boolean;
   send(message: EmailMessage): Promise<EmailSendResult>;
@@ -275,7 +281,7 @@ export interface HttpEmailOptions {
 // answer 2xx, optionally with {id} as the message reference — the
 // common shape of the mainstream providers' send APIs.
 export class HttpEmailProvider implements EmailProvider {
-  readonly name = "HTTP";
+  readonly name: EmailProviderName = "HTTP";
   private readonly fetchFn: FetchFn;
 
   constructor(private readonly opts: HttpEmailOptions = {}) {
@@ -321,7 +327,7 @@ export class HttpEmailProvider implements EmailProvider {
 // tests). Delivery rows record provider "RESEND" so the audit trail
 // names the real sender.
 export class ResendEmailProvider extends HttpEmailProvider {
-  readonly name = "RESEND";
+  readonly name: EmailProviderName = "RESEND";
   constructor(opts: HttpEmailOptions = {}) {
     super({ defaultApiUrl: "https://api.resend.com/emails", ...opts });
   }
