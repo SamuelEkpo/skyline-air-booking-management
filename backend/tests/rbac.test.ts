@@ -25,6 +25,7 @@ beforeEach(async () => {
   await prisma.bookingPassenger.deleteMany();
   await prisma.booking.deleteMany();
   await prisma.auditLog.deleteMany();
+  await prisma.employee.deleteMany(); // Employee rows FK-reference users (seed creates one)
   await prisma.user.deleteMany();
   await prisma.flight.updateMany({ data: { availableSeats: 120 } });
 });

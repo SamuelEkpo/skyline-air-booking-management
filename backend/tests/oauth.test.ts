@@ -101,6 +101,14 @@ afterAll(async () => {
 beforeEach(async () => {
   clearOAuthEnv();
   process.env.FRONTEND_URL = FRONTEND;
+  // Full shared-DB cleanup (same order as the other suites): the seed
+  // creates bookings and an employee that FK-reference users, so
+  // deleting users alone only works if another suite ran first.
+  await prisma.payment.deleteMany();
+  await prisma.seatReservation.deleteMany();
+  await prisma.bookingPassenger.deleteMany();
+  await prisma.booking.deleteMany();
+  await prisma.employee.deleteMany();
   await prisma.user.deleteMany();
 });
 

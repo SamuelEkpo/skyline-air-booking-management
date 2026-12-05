@@ -26,7 +26,7 @@ import { randomInt } from "crypto";
 import jwt from "jsonwebtoken";
 import QRCode from "qrcode";
 import PDFDocument from "pdfkit";
-import { prisma } from "./prisma";
+import { prisma, TX_OPTIONS } from "./prisma";
 import { JWT_SECRET } from "./auth";
 
 // ---------------------------------------------------------------------------
@@ -286,8 +286,14 @@ export async function ensureTickets(booking: any) {
   if (missing.length === 0) return existing;
   await prisma.$transaction(async (tx) => {
     await createTicketsForPassengers(tx, booking, missing);
-  }).catch((e: Error & { code?: string }) => {
-    if (e.code !== "P2002") throw e; // a concurrent read issued them first
+  }, TX_OPTIONS).catch((e: Error & { code?: string }) => {
+    if (e.code === "P2002") return; // a concurrent read issued them first
+    // Containment (2026-12-05): this runs inside READ paths, so a
+    // failed issuance transaction (e.g. a P2028 timeout) must degrade
+    // to returning the tickets that exist — never a rethrow, which
+    // Express 4 would turn into a process-killing unhandled
+    // rejection. The next read retries issuance (it is idempotent).
+    console.error("ensureTickets transaction failed:", e);
   });
   return prisma.ticket.findMany({ where: { bookingId: booking.id } });
 }

@@ -3,7 +3,7 @@ import { Prisma, type PaymentStatus, type RefundStatus } from "@prisma/client";
 import cors from "cors";
 import helmet from "helmet";
 import rateLimit from "express-rate-limit";
-import { prisma } from "./prisma";
+import { prisma, TX_OPTIONS } from "./prisma";
 import { generateBookingReference } from "./utils/reference";
 import {
   hashPassword,
@@ -127,6 +127,13 @@ import {
 } from "./operations";
 
 export const app = express();
+// Render terminates TLS and forwards requests through its proxy, so
+// exactly one proxy hop is trusted: the rate limiters then key on the
+// real client IP from X-Forwarded-For. Without this, express-rate-limit
+// raises ERR_ERL_UNEXPECTED_X_FORWARDED_FOR and limits would key on the
+// proxy instead of the client. Keep it at 1 — trusting more hops would
+// let clients spoof their IP through extra forwarded entries.
+app.set("trust proxy", 1);
 // Phase 1 close-out hardening: secure headers (helmet) + CORS for the
 // existing frontend (cors() defaults, unchanged behaviour) + JSON body.
 // Phase 9: when CORS_ORIGIN is set (comma-separated allowlist), only
@@ -769,7 +776,7 @@ app.post("/api/bookings", bookingLimiter, optionalAuth, async (req: Request, res
   }
 
   let failure: string | null = null;
-  const booking = await prisma.$transaction(async (tx) => {
+  const createdId = await prisma.$transaction(async (tx) => {
     const fresh = await tx.flight.findUnique({ where: { id: flightId } });
     if (!fresh || fresh.availableSeats < seatsNeeded) {
       throw new Error("INSUFFICIENT_SEATS");
@@ -860,11 +867,12 @@ app.post("/api/bookings", bookingLimiter, optionalAuth, async (req: Request, res
         provider: activeProvider().name,
       },
     });
-    return tx.booking.findUnique({
-      where: { id: created.id },
-      include: bookingInclude,
-    });
-  }).catch((e: Error & { code?: string }) => {
+    // The transaction returns just the new booking's id. The full
+    // booking shape (bookingInclude fans out to several more queries)
+    // is loaded AFTER commit, below — keeping those round trips out of
+    // the transaction is part of what keeps it inside its time bound.
+    return created.id;
+  }, TX_OPTIONS).catch((e: Error & { code?: string }) => {
     if (e.message === "INSUFFICIENT_SEATS" || e.message === "CLASS_UNAVAILABLE") {
       failure = e.message;
       return null;
@@ -875,10 +883,22 @@ app.post("/api/bookings", bookingLimiter, optionalAuth, async (req: Request, res
       failure = "SEAT_TAKEN";
       return null;
     }
-    throw e;
+    // ANY other failure — above all a transaction timeout (Prisma
+    // P2028), which is what expired at the old 5s default in
+    // production on 2026-12-05 — becomes an error RESPONSE below.
+    // It must never be rethrown: Express 4 does not catch async
+    // handler rejections, so a rethrow here is an unhandled rejection
+    // that kills the whole Node process (the 2026-12-05 outage:
+    // ~10s hang, Render 502, service down until restart).
+    console.error("booking transaction failed:", e);
+    failure = "TRANSACTION_FAILED";
+    return null;
   });
 
-  if (!booking) {
+  if (!createdId) {
+    if (failure === "TRANSACTION_FAILED") {
+      return error(res, 500, "TRANSACTION_FAILED", "The booking could not be completed because its database transaction failed. No booking was made — please try again.");
+    }
     if (failure === "CLASS_UNAVAILABLE") {
       return error(res, 409, "CLASS_UNAVAILABLE", `The ${fareClass} cabin sold out on this flight.`);
     }
@@ -886,6 +906,19 @@ app.post("/api/bookings", bookingLimiter, optionalAuth, async (req: Request, res
       return error(res, 409, "SEAT_TAKEN", "One of the selected seats has just been taken on this flight. Please pick another seat.");
     }
     return error(res, 409, "INSUFFICIENT_SEATS", "This flight does not have enough available seats.");
+  }
+  const booking = await prisma.booking.findUnique({
+    where: { id: createdId },
+    include: bookingInclude,
+  }).catch((e: Error) => {
+    // The booking COMMITTED; only the read-back failed. Report it as
+    // an error (never crash) — the booking stands and can be retrieved
+    // by reference once the database responds again.
+    console.error("booking load after commit failed:", e);
+    return null;
+  });
+  if (!booking) {
+    return error(res, 500, "TRANSACTION_FAILED", "Your booking was recorded but could not be loaded. Please retrieve it with your booking reference before booking again.");
   }
   // Phase 7 (Module L): booking-confirmed + ticket-issued events.
   // The TICKET_ISSUED email is the Phase 5 ticket delivery, wired
@@ -986,7 +1019,16 @@ app.post("/api/bookings/:reference/cancel", async (req: Request, res: Response) 
       data: { status: "CANCELLED", seat: null, checkedInAt: null },
       include: bookingInclude,
     });
+  }, TX_OPTIONS).catch((e: Error) => {
+    // Same containment as booking creation (2026-12-05): a failed
+    // transaction (e.g. a P2028 timeout) is an error response, never
+    // an unhandled rejection that kills the process.
+    console.error("booking cancellation transaction failed:", e);
+    return null;
   });
+  if (!updated) {
+    return error(res, 500, "TRANSACTION_FAILED", "The cancellation could not be completed because its database transaction failed. The booking was not changed — please try again.");
+  }
 
   // Phase 7 (Module L): cancellation event to the booker.
   await notifyBooking(updated, "BOOKING_CANCELLED");
@@ -1114,6 +1156,7 @@ async function performPassengerCheckIn(booking: any, passenger: any): Promise<Pa
     booking.flight.arrivalAt,
   );
 
+  let txFailure = false;
   const created = await prisma.$transaction(async (tx) => {
     if (newlyAssigned && seat) {
       await tx.bookingPassenger.update({ where: { id: passenger.id }, data: { seat } });
@@ -1153,10 +1196,19 @@ async function performPassengerCheckIn(booking: any, passenger: any): Promise<Pa
       });
     }
     return pass;
-  }).catch((e: Error & { code?: string }) => {
+  }, TX_OPTIONS).catch((e: Error & { code?: string }) => {
     if (e.code === "P2002") return null; // concurrent check-in for this traveller, or a seat race
-    throw e;
+    // Same containment as booking creation (2026-12-05): any other
+    // transaction failure (e.g. a P2028 timeout) becomes a 500
+    // outcome below — never a rethrow, which Express 4 would turn
+    // into a process-killing unhandled rejection.
+    console.error("check-in transaction failed:", e);
+    txFailure = true;
+    return null;
   });
+  if (txFailure) {
+    return { ok: false, status: 500, code: "TRANSACTION_FAILED", message: "Check-in could not be completed because its database transaction failed. Please try again." };
+  }
   if (!created) {
     return { ok: false, status: 409, code: "SEAT_TAKEN", message: "A seat was just taken by another check-in. Please try again." };
   }
@@ -1460,12 +1512,20 @@ app.post("/api/bookings/:reference/modify", optionalAuth, async (req: Request, r
       },
       include: bookingInclude,
     });
-  }).catch((e: Error & { code?: string }) => {
+  }, TX_OPTIONS).catch((e: Error & { code?: string }) => {
     if (e.message === "INSUFFICIENT_SEATS") { failure = "INSUFFICIENT_SEATS"; return null; }
     if (e.code === "P2002") { failure = "SEAT_TAKEN"; return null; }
-    throw e;
+    // Same containment as booking creation (2026-12-05): any other
+    // transaction failure (e.g. a P2028 timeout) becomes a 500
+    // response below — never a process-killing rethrow.
+    console.error("booking modification transaction failed:", e);
+    failure = "TRANSACTION_FAILED";
+    return null;
   });
   if (!updated) {
+    if (failure === "TRANSACTION_FAILED") {
+      return error(res, 500, "TRANSACTION_FAILED", "The modification could not be completed because its database transaction failed. The booking was not changed — please try again.");
+    }
     if (failure === "SEAT_TAKEN") {
       return error(res, 409, "SEAT_TAKEN", "One of the selected seats has just been taken on the new flight. Please pick another seat.");
     }
@@ -2775,10 +2835,19 @@ app.delete("/api/admin/routes/:id", requireAdminOrPermission("routes:write"), as
   // Flights keep their own origin/destination codes, so deleting a
   // catalogue entry only unlinks them (routeId is set null by the
   // update below) — it never deletes flight history.
-  await prisma.$transaction(async (tx) => {
+  const routeDeleted = await prisma.$transaction(async (tx) => {
     await tx.flight.updateMany({ where: { routeId: existing.id }, data: { routeId: null } });
     await tx.route.delete({ where: { id: existing.id } });
+    return true;
+  }, TX_OPTIONS).catch((e: Error) => {
+    // Containment (2026-12-05): a failed transaction is an error
+    // response, never a process-killing unhandled rejection.
+    console.error("route delete transaction failed:", e);
+    return null;
   });
+  if (!routeDeleted) {
+    return error(res, 500, "TRANSACTION_FAILED", "The route could not be deleted because its database transaction failed. Please try again.");
+  }
   await auditOps(req, "routes.delete", "Route", existing.id, { origin: existing.originCode, destination: existing.destinationCode });
   return res.json({ deleted: true, id: existing.id });
 });
@@ -3811,7 +3880,15 @@ app.post("/api/admin/employees", requireAdminOrPermission("employees:write"), as
       },
       include: employeeInclude,
     });
+  }, TX_OPTIONS).catch((e: Error) => {
+    // Containment (2026-12-05): a failed transaction is an error
+    // response, never a process-killing unhandled rejection.
+    console.error("employee create transaction failed:", e);
+    return null;
   });
+  if (!employee) {
+    return error(res, 500, "TRANSACTION_FAILED", "The employee could not be created because its database transaction failed. Please try again.");
+  }
 
   const { actor, actorRole } = auditActor(req);
   await recordAudit({
@@ -3931,7 +4008,15 @@ app.patch("/api/admin/employees/:id", requireAdminOrPermission("employees:write"
       await tx.employee.update({ where: { id: existing.id }, data: employeeData });
     }
     return tx.employee.findUnique({ where: { id: existing.id }, include: employeeInclude });
+  }, TX_OPTIONS).catch((e: Error) => {
+    // Containment (2026-12-05): a failed transaction is an error
+    // response, never a process-killing unhandled rejection.
+    console.error("employee update transaction failed:", e);
+    return null;
   });
+  if (!updated) {
+    return error(res, 500, "TRANSACTION_FAILED", "The employee could not be updated because its database transaction failed. Please try again.");
+  }
 
   const { actor, actorRole } = auditActor(req);
   await recordAudit({
