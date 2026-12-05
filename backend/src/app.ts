@@ -727,19 +727,34 @@ app.post("/api/bookings", bookingLimiter, optionalAuth, async (req: Request, res
   const seatsNeeded = travellers ? seatedCount(travellers) : (req.body.seats as number);
 
   if (flight.availableSeats < seatsNeeded) return error(res, 409, "INSUFFICIENT_SEATS", "This flight does not have enough available seats.");
-  const soldByClass = await classSoldMap(flight.id);
+
+  // Latency (round-up pass, 2026-12-05): the class-sales map, the
+  // taken-seat set and the first booking-reference uniqueness probe
+  // are independent read-only queries. Against the pooled production
+  // database each sequential round trip dominates this handler's
+  // wall time, so they now run as ONE parallel batch. The checks
+  // below still evaluate in the original order (error precedence is
+  // unchanged), nothing in the batch writes, and the side-effecting
+  // user upsert below still happens only after the inventory checks
+  // pass — a rejected booking has exactly the same lack of side
+  // effects as before.
+  const wantedSeats = travellers
+    ? travellers.map((t) => t.seat).filter((s): s is string => Boolean(s))
+    : [];
+  let reference = generateBookingReference();
+  const [soldByClass, taken, firstProbe] = await Promise.all([
+    classSoldMap(flight.id),
+    wantedSeats.length > 0 ? takenSeats(flight.id) : Promise.resolve<Set<string> | null>(null),
+    prisma.booking.findUnique({ where: { reference }, select: { id: true } }),
+  ]);
   if (classCapacities(flight.totalSeats)[fareClass] - soldByClass[fareClass] < seatsNeeded) {
     return error(res, 409, "CLASS_UNAVAILABLE", `The ${fareClass} cabin does not have ${seatsNeeded} seat${seatsNeeded === 1 ? "" : "s"} left on this flight.`);
   }
   // Early seat-hold check for a friendly error; the SeatReservation
   // unique constraint inside the transaction is the real guarantee.
-  if (travellers) {
-    const wanted = travellers.map((t) => t.seat).filter((s): s is string => Boolean(s));
-    if (wanted.length > 0) {
-      const taken = await takenSeats(flight.id);
-      const clash = wanted.find((s) => taken.has(s));
-      if (clash) return error(res, 409, "SEAT_TAKEN", `Seat ${clash} has just been taken on this flight. Please pick another seat.`);
-    }
+  if (taken) {
+    const clash = wantedSeats.find((s) => taken.has(s));
+    if (clash) return error(res, 409, "SEAT_TAKEN", `Seat ${clash} has just been taken on this flight. Please pick another seat.`);
   }
 
   const user = account
@@ -767,12 +782,13 @@ app.post("/api/bookings", bookingLimiter, optionalAuth, async (req: Request, res
     if (dup) return duplicateError(res, dup.reference);
   }
 
-  // Generate a unique booking reference (retry on the rare collision).
-  let reference = generateBookingReference();
-  for (let attempt = 0; attempt < 10; attempt++) {
-    const existing = await prisma.booking.findUnique({ where: { reference } });
-    if (!existing) break;
+  // Booking-reference uniqueness: the first probe already ran in the
+  // parallel batch above; only the (astronomically rare) collision
+  // path pays for further sequential probes.
+  let probe: { id: string } | null = firstProbe;
+  for (let attempt = 0; probe && attempt < 10; attempt++) {
     reference = generateBookingReference();
+    probe = await prisma.booking.findUnique({ where: { reference }, select: { id: true } });
   }
 
   let failure: string | null = null;
@@ -925,8 +941,15 @@ app.post("/api/bookings", bookingLimiter, optionalAuth, async (req: Request, res
   // through this engine: it carries the ticket numbers and activates
   // the day an email provider is configured (until then its delivery
   // record honestly reads NOT_CONFIGURED). notify() never throws.
-  await notifyBooking(booking, "BOOKING_CONFIRMED");
-  await notifyBooking(booking, "TICKET_ISSUED");
+  // The two events write independent rows, so they run in parallel —
+  // one round-trip batch instead of two sequential ones (round-up
+  // latency pass, 2026-12-05). They stay awaited before the response
+  // so the delivery records exist by the time the client is told the
+  // booking succeeded.
+  await Promise.all([
+    notifyBooking(booking, "BOOKING_CONFIRMED"),
+    notifyBooking(booking, "TICKET_ISSUED"),
+  ]);
   return res.status(201).json(bookingJson(await bookingWithClasses(booking)));
 });
 

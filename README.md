@@ -305,6 +305,16 @@ These capabilities are long-term possibilities, not current platform functionali
 
 **Current Stage:** Planning and Architecture.
 
+## 🤝 Handover & Operations
+
+**Selling or transferring this project?** Start with the
+[Buyer Handover Guide](docs/buyer-handover.md) — system overview,
+the complete environment-variable checklist, the accounts/services
+to transfer, a from-scratch setup guide, the secret-rotation
+checklist, and the known limitations, all in one place. Deployment
+details live in [docs/deployment.md](docs/deployment.md) and the
+go-live list in [docs/production-checklist.md](docs/production-checklist.md).
+
 ## 👨‍💻 Project Author
 
 **Samuel Ekpo**

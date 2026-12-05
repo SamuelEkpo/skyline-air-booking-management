@@ -13,9 +13,11 @@
 // HONESTY RULE (spec §12): the email row's status tells the truth.
 //   - SENT only when the provider accepted the message.
 //   - NOT_CONFIGURED when no email provider is configured — the
-//     default state today, because the provider choice is Samuel's
-//     open decision (roadmap §6.3). The message was NOT sent and the
-//     record says exactly that.
+//     state whenever EMAIL_PROVIDER is unset. Resend is the chosen
+//     provider (Samuel, 2026-12-05); delivery starts the moment the
+//     deployment sets EMAIL_PROVIDER=resend + EMAIL_API_KEY +
+//     EMAIL_FROM. The message was NOT sent and the record says
+//     exactly that.
 //   - FAILED when a configured provider errored (reason recorded).
 // notify() never throws: a notification problem must not break the
 // booking/payment/request that caused the event (same contract as
@@ -31,6 +33,16 @@
 //     API), so choosing one later is an env change, not a rewrite.
 //     Tests point it at a local stub server or inject a mock — no
 //     test ever calls a live provider.
+//   - ResendEmailProvider ("RESEND") — the chosen provider (Samuel,
+//     2026-12-05). Same wire shape as the generic adapter, verified
+//     against Resend's send API: POST https://api.resend.com/emails
+//     with Authorization: Bearer <key> and JSON
+//     {from,to,subject,text} (Resend also accepts html; the engine's
+//     templates are plain text). A 200 answer carries {id}, recorded
+//     as the provider reference; errors carry {message}, recorded as
+//     the failure reason. EMAIL_API_URL may override the endpoint
+//     (tests point it at a stub); EMAIL_PROVIDER=resend is all the
+//     selection the deployment needs.
 // SMS/WhatsApp: the channel enum keeps the values open (spec Module
 // L), but no provider implements them in this phase and the engine
 // creates no such rows — claiming otherwise would be fake.
@@ -252,6 +264,10 @@ export interface HttpEmailOptions {
   apiKey?: string;
   from?: string;
   fetchFn?: FetchFn;
+  // Endpoint used when neither opts.apiUrl nor EMAIL_API_URL is set
+  // (a named provider's canonical send URL; the generic adapter has
+  // none and stays unconfigured without an explicit URL).
+  defaultApiUrl?: string;
 }
 
 // Generic transactional-email HTTP adapter. Expects the endpoint to
@@ -267,7 +283,7 @@ export class HttpEmailProvider implements EmailProvider {
   }
 
   private apiUrl(): string {
-    return this.opts.apiUrl ?? process.env.EMAIL_API_URL ?? "";
+    return this.opts.apiUrl ?? process.env.EMAIL_API_URL ?? this.opts.defaultApiUrl ?? "";
   }
   private apiKey(): string {
     return this.opts.apiKey ?? process.env.EMAIL_API_KEY ?? "";
@@ -298,6 +314,19 @@ export class HttpEmailProvider implements EmailProvider {
   }
 }
 
+// Resend (the selected provider): the generic HTTP adapter with
+// Resend's canonical send endpoint as the default URL, so the
+// production env only needs EMAIL_PROVIDER=resend, EMAIL_API_KEY
+// and EMAIL_FROM (EMAIL_API_URL remains as an override, e.g. for
+// tests). Delivery rows record provider "RESEND" so the audit trail
+// names the real sender.
+export class ResendEmailProvider extends HttpEmailProvider {
+  readonly name = "RESEND";
+  constructor(opts: HttpEmailOptions = {}) {
+    super({ defaultApiUrl: "https://api.resend.com/emails", ...opts });
+  }
+}
+
 // Test double: captures every message and reports success. Used by
 // the test-suite via setEmailProviderForTests — never selected by env.
 export class MockEmailProvider implements EmailProvider {
@@ -317,6 +346,7 @@ export class MockEmailProvider implements EmailProvider {
 
 const noProvider = new NoEmailProvider();
 const httpProvider = new HttpEmailProvider();
+const resendProvider = new ResendEmailProvider();
 let testProvider: EmailProvider | null = null;
 
 // Test hook (mirrors how the payment tests inject a stub gateway):
@@ -327,11 +357,15 @@ export function setEmailProviderForTests(provider: EmailProvider | null): void {
 }
 
 // The provider email delivery currently runs through. EMAIL_PROVIDER
-// selects it ("http" → the HTTP adapter); anything else is the honest
-// no-send default. Read per call so env flips need no code change.
+// selects it ("resend" → Resend, "http" → the generic HTTP adapter);
+// anything else is the honest no-send default. Read per call so env
+// flips need no code change.
 export function activeEmailProvider(): EmailProvider {
   if (testProvider) return testProvider;
-  return (process.env.EMAIL_PROVIDER ?? "").toLowerCase() === "http" ? httpProvider : noProvider;
+  const selected = (process.env.EMAIL_PROVIDER ?? "").toLowerCase();
+  if (selected === "resend") return resendProvider;
+  if (selected === "http") return httpProvider;
+  return noProvider;
 }
 
 // ---------------------------------------------------------------------------
@@ -397,7 +431,7 @@ export async function notify(input: NotifyInput): Promise<{ inAppId: string | nu
           status: "NOT_CONFIGURED",
           provider: provider.name,
           failureReason:
-            "Not sent — no email provider is configured (EMAIL_PROVIDER is unset). Choose a provider (roadmap §6.3) and set EMAIL_PROVIDER/EMAIL_API_URL/EMAIL_API_KEY/EMAIL_FROM to start delivery.",
+            "Not sent — no email provider is configured (EMAIL_PROVIDER is unset). Set EMAIL_PROVIDER=resend with EMAIL_API_KEY and EMAIL_FROM to start delivery through Resend (see docs/buyer-handover.md).",
         },
       });
     } else {
