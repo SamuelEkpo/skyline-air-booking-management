@@ -374,6 +374,27 @@ export const ROUTES: RouteDoc[] = [
     },
   },
   {
+    method: "post", path: "/api/bookings/lookup", tag: "Bookings",
+    summary: "Secure PNR lookup (e-ticket spec 2026-12-10): booking reference + lead passenger surname (or signed-in owner/staff). Reference alone returns 404. Rate-limited.",
+    requestBody: body({ type: "object", required: ["reference"], properties: { reference: { type: "string" }, lastName: { type: "string" } } }),
+    responses: { "200": json({ type: "object" }), "404": errorResponse("Not found or access denied") },
+  },
+  {
+    method: "get", path: "/api/bookings/{reference}/tickets/pdf", tag: "Tickets",
+    summary: "Combined multi-passenger e-ticket PDF (one page per traveller). Secured by surname, owner/staff auth, or the signed download token sent by email/WhatsApp (invalidated on reissue).",
+    responses: { "200": json({ type: "object" }), "404": errorResponse("Not found or access denied") },
+  },
+  {
+    method: "post", path: "/api/bookings/{reference}/tickets/resend", tag: "Tickets",
+    summary: "Resend e-tickets by email (PDF attached) and WhatsApp to the booking phone. Delivery attempts recorded per ticket; NOT_CONFIGURED when a channel has no provider configured.",
+    responses: { "200": json({ type: "object" }), "404": errorResponse("Not found or access denied") },
+  },
+  {
+    method: "get", path: "/api/bookings/{reference}/passengers/{passengerId}/boarding-pass/pdf", tag: "Boarding",
+    summary: "Boarding-pass PDF (distinct document, issued at check-in). Secured like other booking reads.",
+    responses: { "200": json({ type: "object" }), "404": errorResponse("Not found or access denied") },
+  },
+  {
     method: "post", path: "/api/bookings/{reference}/pay", tag: "Payments",
     summary: "Start or resume payment for a booking (Phase 6). With a gateway configured (Flutterwave is Skyline's active provider since 2026-12-04, selected by FLUTTERWAVE_SECRET_KEY; Paystack dormant, selected by PAYMENT_PROVIDER or their keys alone), initializes the hosted checkout and returns authorizationUrl; the payment becomes PAID only via the verified webhook or /pay/verify — never on return from checkout. With no gateway configured (the default STUB provider) it honestly reports that nothing is being collected and the payment stays PENDING. A FAILED payment is retried as a new payment row.",
     security: [{ bearerAuth: [] }, {}],
@@ -463,6 +484,19 @@ export const ROUTES: RouteDoc[] = [
       "404": errorResponse("Ticket or boarding pass not found, or traveller not checked in"),
       "409": errorResponse("Already boarded, ticket void, or payment not completed (PAYMENT_REQUIRED)"),
     },
+  },
+  {
+    method: "post", path: "/api/admin/tickets/verify", tag: "Tickets",
+    summary: "Staff e-ticket verification (boarding:validate; audit-logged): signed ticket QR or ticketNumber+reference. Cancelled (VOID) and reissued (superseded copy) tickets fail with 409.",
+    security: adminAccess,
+    requestBody: body({ type: "object", properties: { payload: { type: "string" }, ticketNumber: { type: "string" }, reference: { type: "string" } } }),
+    responses: { "200": json({ type: "object" }), "404": errorResponse("Not found or access denied") },
+  },
+  {
+    method: "post", path: "/api/admin/bookings/{reference}/tickets/resend", tag: "Tickets",
+    summary: "Staff resend of e-tickets by email + WhatsApp (tickets:read; audit-logged).",
+    security: adminAccess,
+    responses: { "200": json({ type: "object" }), "404": errorResponse("Not found or access denied") },
   },
   {
     method: "get", path: "/api/admin/flights/{id}/boarding", tag: "Boarding",
@@ -1839,7 +1873,7 @@ const schemas = {
       userId: { type: "string", nullable: true },
       recipientEmail: { type: "string" },
       channel: { type: "string", enum: ["IN_APP", "EMAIL", "SMS", "WHATSAPP"] },
-      event: { type: "string", enum: ["BOOKING_CONFIRMED", "PAYMENT_RECEIVED", "TICKET_ISSUED", "BOOKING_CANCELLED", "FLIGHT_STATUS_CHANGED", "CHECK_IN_OPENED", "REFUND_PROCESSED", "SUPPORT_TICKET_CREATED", "SUPPORT_TICKET_UPDATED"] },
+      event: { type: "string", enum: ["BOOKING_CONFIRMED", "PAYMENT_RECEIVED", "TICKET_ISSUED", "BOOKING_CANCELLED", "FLIGHT_STATUS_CHANGED", "CHECK_IN_OPENED", "TICKET_REISSUED", "BOARDING_PASS_ISSUED", "REFUND_PROCESSED", "SUPPORT_TICKET_CREATED", "SUPPORT_TICKET_UPDATED"] },
       subject: { type: "string" },
       body: { type: "string" },
       status: { type: "string", enum: ["QUEUED", "SENT", "FAILED", "NOT_CONFIGURED"] },

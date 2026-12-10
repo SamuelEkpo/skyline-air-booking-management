@@ -179,6 +179,8 @@ enum NotificationEvent {
   BOOKING_CANCELLED
   FLIGHT_STATUS_CHANGED
   CHECK_IN_OPENED
+  TICKET_REISSUED
+  BOARDING_PASS_ISSUED
   REFUND_PROCESSED
   SUPPORT_TICKET_CREATED
   SUPPORT_TICKET_UPDATED
@@ -436,6 +438,19 @@ model Booking {
   // selected at booking time (see BookingPassenger.seat).
   seat        String?
   checkedInAt DateTime?
+  // E-ticket spec (2026-12-10): booking channel + fare-breakdown
+  // snapshot. Breakdown columns are nullable: bookings made before
+  // this policy existed have no snapshot and the ticket honestly
+  // reports taxes/charges as included in the fare rather than
+  // inventing a split. New bookings snapshot base fare, taxes and
+  // service charge (src/reservations.ts fareBreakdown; rates are
+  // env-configured and default to zero, preserving prior totals).
+  channel             String   @default("WEB")
+  baseFareAmount      Decimal? @db.Decimal(10, 2)
+  taxAmount           Decimal? @db.Decimal(10, 2)
+  serviceChargeAmount Decimal? @db.Decimal(10, 2)
+  emergencyContactName  String?
+  emergencyContactPhone String?
 
   user     User      @relation(fields: [userId], references: [id])
   flight   Flight    @relation(fields: [flightId], references: [id])
@@ -475,6 +490,14 @@ model BookingPassenger {
   fareClass  FareClass // the booking's fare class, copied for per-passenger ticketing (Phase 5)
   fareAmount Decimal @db.Decimal(10, 2)
   seat       String? // seat label chosen at booking or assigned at check-in; null for infants and for travellers who have not picked/assigned a seat yet
+  // E-ticket spec (2026-12-10): optional traveller details, collected
+  // only when supplied ("where required" / optional in the spec).
+  // Passport numbers are displayed masked on tickets/documents.
+  gender              String?
+  nationality         String?
+  passportNumber      String?
+  frequentFlyerNumber String?
+  specialAssistance   String?
 
   booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
   seatReservation SeatReservation?
@@ -507,6 +530,14 @@ model Ticket {
   bookingId          String
   bookingPassengerId String   @unique
   status             TicketStatus @default(ISSUED)
+  // E-ticket spec (2026-12-10): reissue versioning. A modification
+  // reissues the ticket in place: version increments and
+  // verificationId rotates, so a previously downloaded/printed
+  // ticket's signed QR (old version + old verificationId) fails
+  // staff verification even though the ticket number is unchanged.
+  version            Int      @default(1)
+  verificationId     String   @unique @default(uuid())
+  reissuedAt         DateTime?
   fareAmount         Decimal @db.Decimal(10, 2) // snapshot of BookingPassenger.fareAmount at issue/last modification
   currency           String
   issuedAt           DateTime @default(now())
@@ -535,6 +566,7 @@ model BoardingPass {
   bookingPassengerId String    @unique
   ticketId           String    @unique
   seat               String? // null for lap infants (they share the accompanying adult's seat)
+  boardingGroup      String? // derived at check-in from cabin/seat (src/tickets.ts boardingGroupFor)
   gate               String
   boardingAt         DateTime // departure minus 40 minutes, as on the Phase 3 pass
   qrPayload          String // signed verification token encoded in the QR code
@@ -693,6 +725,8 @@ model Notification {
   id              String @id @default(uuid())
   userId          String? // recipient account (passenger/guest record); null only for email-only recipients
   recipientEmail  String // address the email channel targeted (snapshot at send time)
+  recipientPhone  String? // WhatsApp number targeted, international format (snapshot)
+  ticketId        String? // e-ticket this delivery attempt carried, when ticket-scoped
   channel         NotificationChannel
   event           NotificationEvent
   subject         String
@@ -719,6 +753,7 @@ model Notification {
   @@index([event])
   @@index([status])
   @@index([supportTicketId])
+  @@index([ticketId])
 }
 
 // Phase 7 — support tickets (spec Module K, roadmap §3). A passenger

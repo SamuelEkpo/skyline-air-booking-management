@@ -18,6 +18,8 @@ import {
   formatMoney,
   formatTime,
   ticketPdfUrl,
+  bookingTicketsPdfUrl,
+  resendTickets,
   FALLBACK_AIRPORTS,
 } from "../../lib/api";
 import { useEffect } from "react";
@@ -42,7 +44,7 @@ function BoardingPassCard({ booking, pass }: { booking: Booking; pass: BoardingP
   useEffect(() => {
     if (qrImage || !passengerId) return;
     let live = true;
-    fetchBoardingPass(booking.reference, passengerId)
+    fetchBoardingPass(booking.reference, passengerId, booking.passenger.lastName)
       .then((full) => {
         if (live) setQrImage(full.qrImage ?? null);
       })
@@ -124,6 +126,7 @@ function BoardingPassCard({ booking, pass }: { booking: Booking; pass: BoardingP
 export default function ManagePage() {
   const [airports, setAirports] = useState<Airport[]>(FALLBACK_AIRPORTS);
   const [reference, setReference] = useState("");
+  const [surname, setSurname] = useState("");
   const [booking, setBooking] = useState<Booking | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirmingCancel, setConfirmingCancel] = useState(false);
@@ -209,7 +212,13 @@ export default function ManagePage() {
     setBooking(null);
     setConfirmingCancel(false);
     try {
-      const data = await api<Booking>(`/api/bookings/${encodeURIComponent(refValue.trim().toUpperCase())}`);
+      const data = await api<Booking>("/api/bookings/lookup", {
+        method: "POST",
+        body: JSON.stringify({
+          reference: refValue.trim().toUpperCase(),
+          lastName: surname.trim() || booking?.passenger.lastName || undefined,
+        }),
+      });
       setBooking(data);
       return data;
     } catch (err) {
@@ -478,7 +487,7 @@ export default function ManagePage() {
   return (
     <main className="container">
       <h1 className="page-title">Manage your booking</h1>
-      <p className="page-sub">Enter the booking reference from your confirmation (it looks like SKY-7K2QX9).</p>
+      <p className="page-sub">Enter your booking reference (it looks like SKY-7K2QX9) and the lead passenger surname.</p>
 
       <form className="panel" style={{ marginTop: 0 }} onSubmit={lookup}>
         <div className="form-grid">
@@ -490,6 +499,15 @@ export default function ManagePage() {
               placeholder="SKY-XXXXXX"
               required
               style={{ letterSpacing: "0.06em" }}
+            />
+          </label>
+          <label className="field">
+            Lead passenger surname
+            <input
+              value={surname}
+              onChange={(e) => setSurname(e.target.value)}
+              placeholder="Surname"
+              autoComplete="family-name"
             />
           </label>
         </div>
@@ -622,7 +640,7 @@ export default function ManagePage() {
                             {t.payment?.provider === "STUB" ? "Payment not collected — stub" : "Payment not collected yet"}
                           </span>
                         )}{" "}
-                        <a className="linklike" href={ticketPdfUrl(t.ticketNumber)}>
+                        <a className="linklike" href={ticketPdfUrl(t.ticketNumber, booking.passenger.lastName)}>
                           Download PDF
                         </a>
                       </li>
@@ -630,7 +648,34 @@ export default function ManagePage() {
                   </ul>
                   <span style={{ color: "var(--muted)", fontSize: "0.85rem" }}>
                     {booking.tickets[0]?.validityNote}
+                    {booking.tickets[0]?.baggage ? ` Baggage: ${booking.tickets[0].baggage.summary}.` : ""}
                   </span>
+                  <div style={{ marginTop: "0.5rem", display: "flex", gap: "0.8rem", flexWrap: "wrap" }}>
+                    <a className="linklike" href={bookingTicketsPdfUrl(booking.reference, booking.passenger.lastName)}>
+                      Download all tickets (PDF)
+                    </a>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        try {
+                          const deliveries = await resendTickets(booking.reference, booking.passenger.lastName);
+                          const sent = deliveries.filter((d) => d.status === "SENT").length;
+                          setNotice(sent > 0
+                            ? "Your ticket has been resent by email/WhatsApp."
+                            : "Resend recorded — delivery channels are not configured yet, so nothing was sent. Download the PDF above instead.");
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : "Resend failed.");
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                    >
+                      Resend by email / WhatsApp
+                    </button>
+                  </div>
                 </dd>
               </>
             )}

@@ -134,8 +134,12 @@ describe("notification engine — booking lifecycle (Phase 7 item 1)", () => {
   it("booking creation emits BOOKING_CONFIRMED + TICKET_ISSUED; with no provider configured the email records honestly read NOT_CONFIGURED", async () => {
     const b = await bookFlight();
     const rows = await prisma.notification.findMany({ where: { bookingId: b.id }, orderBy: { event: "asc" } });
-    // Two events × two channels.
-    expect(rows).toHaveLength(4);
+    // BOOKING_CONFIRMED (in-app + email) + TICKET_ISSUED
+    // (in-app + email + WhatsApp, e-ticket delivery 2026-12-10).
+    expect(rows).toHaveLength(5);
+    const whatsapps = rows.filter((r) => r.channel === "WHATSAPP");
+    expect(whatsapps).toHaveLength(1);
+    expect(whatsapps[0].status).toBe("NOT_CONFIGURED");
     const inApp = rows.filter((r) => r.channel === "IN_APP");
     expect(inApp).toHaveLength(2);
     expect(inApp.every((r) => r.status === "SENT" && r.sentAt)).toBe(true);
@@ -270,7 +274,7 @@ describe("notification engine — booking lifecycle (Phase 7 item 1)", () => {
     const res = await admin(request(app).post(`/api/admin/flights/${flight.id}/status`)).send({ status: "DELAYED" });
     expect(res.status).toBe(200);
     const notes = await prisma.notification.findMany({ where: { event: "FLIGHT_STATUS_CHANGED" } });
-    expect(notes.length).toBe(2); // one booking × two channels
+    expect(notes.length).toBe(3); // one booking × in-app/email/WhatsApp
     expect(notes.every((n) => n.bookingId === live.id)).toBe(true);
     expect(notes[0].body).toContain("delayed");
   });
@@ -306,7 +310,7 @@ describe("notification engine — booking lifecycle (Phase 7 item 1)", () => {
     expect(first.status).toBe(200);
     expect(first.body.created).toBe(1);
     const rows = await prisma.notification.findMany({ where: { bookingId: bookingRow!.id, event: "CHECK_IN_OPENED" } });
-    expect(rows.length).toBe(2);
+    expect(rows.length).toBe(3) // in-app + email + WhatsApp;
     const second = await request(app)
       .post("/api/admin/notifications/dispatch-check-in-opened")
       .set("Authorization", `Bearer ${csr}`)

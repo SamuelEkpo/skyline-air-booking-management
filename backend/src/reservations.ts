@@ -313,6 +313,12 @@ export interface TravellerInput {
   lastName: string;
   type: PassengerType;
   seat?: string | null;
+  // E-ticket spec (2026-12-10): optional, stored only when supplied.
+  gender?: string | null;
+  nationality?: string | null;
+  passportNumber?: string | null;
+  frequentFlyerNumber?: string | null;
+  specialAssistance?: string | null;
 }
 
 const fullName = (first: string, last: string) => `${first.trim().toLowerCase()} ${last.trim().toLowerCase()}`;
@@ -393,7 +399,19 @@ export function validateTravellers(
       if (seenSeats.has(seat)) return { error: `Seat ${seat} was selected more than once.` };
       seenSeats.add(seat);
     }
-    travellers.push({ firstName: t.firstName.trim(), lastName: t.lastName.trim(), type: t.type, seat });
+    const opt = (v: unknown, max = 80): string | null =>
+      typeof v === "string" && v.trim().length > 0 ? v.trim().slice(0, max) : null;
+    travellers.push({
+      firstName: t.firstName.trim(),
+      lastName: t.lastName.trim(),
+      type: t.type,
+      seat,
+      gender: opt(t.gender, 20),
+      nationality: opt(t.nationality, 60),
+      passportNumber: opt(t.passportNumber, 30),
+      frequentFlyerNumber: opt(t.frequentFlyerNumber, 30),
+      specialAssistance: opt(t.specialAssistance, 200),
+    });
   }
   if (adults === 0) return { error: "A booking needs at least one adult passenger." };
   if (infants > adults) return { error: "At most one infant may travel per adult." };
@@ -406,4 +424,33 @@ export function seatedCount(travellers: TravellerInput[]): number {
 
 export function totalFare(basePrice: number, fareClass: FareClass, travellers: TravellerInput[]): number {
   return roundMoney(travellers.reduce((s, t) => s + fareFor(basePrice, fareClass, t.type), 0));
+}
+
+// ---------------------------------------------------------------------------
+// Fare breakdown (e-ticket spec §7, 2026-12-10). Taxes/airport charges
+// and the service charge are commercial policy, env-configured:
+//   FARE_TAX_PERCENT            % of base fare (default 0)
+//   FARE_SERVICE_CHARGE         flat per booking, booking currency (default 0)
+// Defaults of zero preserve every pre-existing total exactly; a buyer
+// sets real rates and new bookings snapshot the split. The ticket
+// prints the snapshot — never a retro-invented breakdown.
+// ---------------------------------------------------------------------------
+export interface FareBreakdown {
+  baseFare: number;
+  taxesAndCharges: number;
+  serviceCharge: number;
+  total: number;
+}
+
+export function fareBreakdown(baseFare: number): FareBreakdown {
+  const taxPct = Number(process.env.FARE_TAX_PERCENT);
+  const svc = Number(process.env.FARE_SERVICE_CHARGE);
+  const taxesAndCharges = roundMoney(baseFare * (Number.isFinite(taxPct) && taxPct > 0 ? taxPct / 100 : 0));
+  const serviceCharge = roundMoney(Number.isFinite(svc) && svc > 0 ? svc : 0);
+  return {
+    baseFare: roundMoney(baseFare),
+    taxesAndCharges,
+    serviceCharge,
+    total: roundMoney(baseFare + taxesAndCharges + serviceCharge),
+  };
 }

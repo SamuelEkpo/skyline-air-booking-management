@@ -646,7 +646,7 @@ export default function AccountPage() {
                       {pass
                         ? ` · Boarding pass: seat ${pass.seat ?? "lap infant"}, gate ${pass.gate}${pass.boardedAt ? " · Boarded" : ""}`
                         : ""}{" "}
-                      <a className="linklike" href={ticketPdfUrl(t.ticketNumber)}>
+                      <a className="linklike" href={ticketPdfUrl(t.ticketNumber, b.passenger.lastName)}>
                         PDF
                       </a>
                     </li>

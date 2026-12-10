@@ -61,6 +61,8 @@ export const NOTIFICATION_EVENTS = [
   "BOOKING_CANCELLED",
   "FLIGHT_STATUS_CHANGED",
   "CHECK_IN_OPENED",
+  "TICKET_REISSUED",
+  "BOARDING_PASS_ISSUED",
   "REFUND_PROCESSED",
   "SUPPORT_TICKET_CREATED",
   "SUPPORT_TICKET_UPDATED",
@@ -92,6 +94,7 @@ export interface TemplateData {
   toStatus?: string;
   ticketReference?: string; // support ticket reference (SUP-…)
   ticketSubject?: string;
+  ticketLink?: string; // secure ticket download/manage link
 }
 
 function routeLine(d: TemplateData): string {
@@ -129,10 +132,36 @@ export function renderTemplate(event: NotificationEventName, d: TemplateData): {
           d.paymentCollected
             ? `Payment is confirmed, so your ticket is valid for travel.`
             : `Please note: payment has not been collected yet, so the ticket is not yet valid for travel. It becomes valid as soon as payment is confirmed.`,
-          `Download each ticket as a PDF from your booking (GET /api/tickets/<ticket-number>/pdf) or the ticket wallet in your account.`,
+          d.ticketLink ? `Download your ticket PDF (all passengers): ${d.ticketLink}` : `Download each ticket as a PDF from your booking or the ticket wallet in your account.`,
+          `Manage your booking with reference ${ref} and the lead passenger surname.`,
         ].filter(Boolean).join("\n"),
       };
     }
+    case "TICKET_REISSUED":
+      return {
+        subject: `Your Skyline Airways e-ticket has been reissued — ${ref}`,
+        body: [
+          `Dear ${d.passengerName ?? "passenger"},`,
+          ``,
+          `Your booking ${ref} was changed, so your e-ticket has been reissued.`,
+          routeLine(d),
+          (d.ticketNumbers ?? []).length ? `Ticket number(s): ${(d.ticketNumbers ?? []).join(", ")}.` : ``,
+          `IMPORTANT: earlier copies of this ticket are no longer valid and will fail verification. Use only the new ticket.`,
+          d.ticketLink ? `Download the new ticket PDF: ${d.ticketLink}` : ``,
+        ].filter(Boolean).join("\n"),
+      };
+    case "BOARDING_PASS_ISSUED":
+      return {
+        subject: `Your boarding pass — ${ref}`,
+        body: [
+          `Dear ${d.passengerName ?? "passenger"},`,
+          ``,
+          `You are checked in for booking ${ref}. Your boarding pass is attached / linked below.`,
+          routeLine(d),
+          d.ticketLink ? `Download your boarding pass PDF: ${d.ticketLink}` : ``,
+          `Be at the gate by the boarding time shown on the pass, with photo ID.`,
+        ].filter(Boolean).join("\n"),
+      };
     case "PAYMENT_RECEIVED":
       return {
         subject: `Payment received — ${ref}`,
@@ -221,10 +250,15 @@ export function renderTemplate(event: NotificationEventName, d: TemplateData): {
 // Email providers
 // ---------------------------------------------------------------------------
 
+export interface EmailAttachment {
+  filename: string;
+  contentBase64: string;
+}
 export interface EmailMessage {
   to: string;
   subject: string;
   text: string;
+  attachments?: EmailAttachment[];
 }
 
 export interface EmailSendResult {
@@ -310,7 +344,12 @@ export class HttpEmailProvider implements EmailProvider {
         Authorization: `Bearer ${this.apiKey()}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ from: this.from(), to: message.to, subject: message.subject, text: message.text }),
+      body: JSON.stringify({
+        from: this.from(), to: message.to, subject: message.subject, text: message.text,
+        ...(message.attachments?.length
+          ? { attachments: message.attachments.map((a) => ({ filename: a.filename, content: a.contentBase64 })) }
+          : {}),
+      }),
     });
     const json: any = await res.json().catch(() => null);
     if (!res.ok) {
@@ -374,38 +413,223 @@ export function activeEmailProvider(): EmailProvider {
   return noProvider;
 }
 
+
+// ---------------------------------------------------------------------------
+// WhatsApp delivery (Samuel, 2026-12-10: "the ticket will always sent
+// through their mail or WhatsApp message"). Transactional booking
+// messages only, to the phone number on the booking.
+//
+// Sending requires a WhatsApp Business API provider — there is no
+// free/unofficial route that is safe for a product being sold:
+//   WHATSAPP_PROVIDER=meta    Meta WhatsApp Cloud API. Needs a Meta
+//     app + WhatsApp Business Account (WABA), a registered sender
+//     phone number, WHATSAPP_ACCESS_TOKEN, WHATSAPP_PHONE_NUMBER_ID,
+//     and an APPROVED message template (WHATSAPP_TEMPLATE_NAME,
+//     default "skyline_ticket") with body parameters
+//     {{1}}=passenger name {{2}}=PNR {{3}}=flight summary
+//     {{4}}=secure ticket link. Set WHATSAPP_TEMPLATE_HAS_DOCUMENT=1
+//     if the approved template has a document header — the ticket
+//     PDF link is then sent as the document too.
+//   WHATSAPP_PROVIDER=twilio  Twilio WhatsApp. Needs
+//     WHATSAPP_TWILIO_ACCOUNT_SID, WHATSAPP_TWILIO_AUTH_TOKEN,
+//     WHATSAPP_TWILIO_FROM (whatsapp:+234...) and an approved
+//     Content template SID in WHATSAPP_TEMPLATE_NAME.
+// Unset/unconfigured => NOT_CONFIGURED rows, exactly like email:
+// the record says the message was NOT sent. Never a fake send.
+// ---------------------------------------------------------------------------
+export type WhatsAppProviderName = "NONE" | "META" | "TWILIO" | "MOCK";
+
+export interface WhatsAppMessage {
+  to: string; // international digits, no +
+  passengerName: string;
+  reference: string;
+  flightSummary: string;
+  ticketLink: string | null;
+  text: string; // rendered body (Twilio free-form / records)
+}
+
+export interface WhatsAppProvider {
+  readonly name: WhatsAppProviderName;
+  isConfigured(): boolean;
+  send(message: WhatsAppMessage): Promise<EmailSendResult>;
+}
+
+// Normalise to international digits. Nigerian local 0xxxxxxxxxx
+// becomes 234xxxxxxxxxx (Skyline's home market); +/00 prefixes and
+// punctuation are stripped. Returns null when not plausibly a phone.
+export function normalizePhone(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  let d = raw.replace(/[^\d+]/g, "");
+  if (d.startsWith("+")) d = d.slice(1);
+  if (d.startsWith("00")) d = d.slice(2);
+  if (/^0\d{10}$/.test(d)) d = `234${d.slice(1)}`;
+  return /^\d{10,15}$/.test(d) ? d : null;
+}
+
+export class NoWhatsAppProvider implements WhatsAppProvider {
+  readonly name = "NONE" as const;
+  isConfigured(): boolean { return false; }
+  async send(_m: WhatsAppMessage): Promise<EmailSendResult> { throw new EmailNotConfiguredError(); }
+}
+
+export class MetaWhatsAppProvider implements WhatsAppProvider {
+  readonly name = "META" as const;
+  constructor(private readonly fetchFn: FetchFn = fetch) {}
+  private token(): string { return process.env.WHATSAPP_ACCESS_TOKEN ?? ""; }
+  private phoneNumberId(): string { return process.env.WHATSAPP_PHONE_NUMBER_ID ?? ""; }
+  isConfigured(): boolean { return this.token().length > 0 && this.phoneNumberId().length > 0; }
+  async send(m: WhatsAppMessage): Promise<EmailSendResult> {
+    if (!this.isConfigured()) throw new EmailNotConfiguredError();
+    const version = process.env.WHATSAPP_GRAPH_VERSION || "v21.0";
+    const components: unknown[] = [];
+    if (process.env.WHATSAPP_TEMPLATE_HAS_DOCUMENT === "1" && m.ticketLink) {
+      components.push({
+        type: "header",
+        parameters: [{ type: "document", document: { link: m.ticketLink, filename: `skyline-ticket-${m.reference}.pdf` } }],
+      });
+    }
+    components.push({
+      type: "body",
+      parameters: [m.passengerName, m.reference, m.flightSummary, m.ticketLink ?? ""]
+        .map((text) => ({ type: "text", text })),
+    });
+    const res = await this.fetchFn(
+      `https://graph.facebook.com/${version}/${this.phoneNumberId()}/messages`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${this.token()}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          messaging_product: "whatsapp",
+          to: m.to,
+          type: "template",
+          template: {
+            name: process.env.WHATSAPP_TEMPLATE_NAME || "skyline_ticket",
+            language: { code: process.env.WHATSAPP_TEMPLATE_LANGUAGE || "en" },
+            components,
+          },
+        }),
+      },
+    );
+    const json: any = await res.json().catch(() => null);
+    if (!res.ok) throw new Error(`WhatsApp (Meta) HTTP ${res.status}: ${json?.error?.message ?? "send failed"}`);
+    return { providerReference: json?.messages?.[0]?.id ?? null };
+  }
+}
+
+export class TwilioWhatsAppProvider implements WhatsAppProvider {
+  readonly name = "TWILIO" as const;
+  constructor(private readonly fetchFn: FetchFn = fetch) {}
+  private sid(): string { return process.env.WHATSAPP_TWILIO_ACCOUNT_SID ?? ""; }
+  private auth(): string { return process.env.WHATSAPP_TWILIO_AUTH_TOKEN ?? ""; }
+  private from(): string { return process.env.WHATSAPP_TWILIO_FROM ?? ""; }
+  isConfigured(): boolean { return this.sid().length > 0 && this.auth().length > 0 && this.from().length > 0; }
+  async send(m: WhatsAppMessage): Promise<EmailSendResult> {
+    if (!this.isConfigured()) throw new EmailNotConfiguredError();
+    const form = new URLSearchParams({
+      From: this.from().startsWith("whatsapp:") ? this.from() : `whatsapp:${this.from()}`,
+      To: `whatsapp:+${m.to}`,
+    });
+    const contentSid = process.env.WHATSAPP_TEMPLATE_NAME ?? "";
+    if (contentSid.startsWith("HX")) {
+      form.set("ContentSid", contentSid);
+      form.set("ContentVariables", JSON.stringify({
+        "1": m.passengerName, "2": m.reference, "3": m.flightSummary, "4": m.ticketLink ?? "",
+      }));
+    } else {
+      form.set("Body", m.text);
+      if (m.ticketLink) form.set("MediaUrl", m.ticketLink);
+    }
+    const res = await this.fetchFn(
+      `https://api.twilio.com/2010-04-01/Accounts/${this.sid()}/Messages.json`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${Buffer.from(`${this.sid()}:${this.auth()}`).toString("base64")}`,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: form.toString(),
+      },
+    );
+    const json: any = await res.json().catch(() => null);
+    if (!res.ok) throw new Error(`WhatsApp (Twilio) HTTP ${res.status}: ${json?.message ?? "send failed"}`);
+    return { providerReference: json?.sid ?? null };
+  }
+}
+
+export class MockWhatsAppProvider implements WhatsAppProvider {
+  readonly name = "MOCK" as const;
+  readonly sent: WhatsAppMessage[] = [];
+  failWith: Error | null = null;
+  constructor(private readonly configured = true) {}
+  isConfigured(): boolean { return this.configured; }
+  async send(m: WhatsAppMessage): Promise<EmailSendResult> {
+    if (this.failWith) throw this.failWith;
+    this.sent.push(m);
+    return { providerReference: `mock-wa-${this.sent.length}` };
+  }
+}
+
+const noWhatsApp = new NoWhatsAppProvider();
+const metaWhatsApp = new MetaWhatsAppProvider();
+const twilioWhatsApp = new TwilioWhatsAppProvider();
+let testWhatsApp: WhatsAppProvider | null = null;
+export function setWhatsAppProviderForTests(provider: WhatsAppProvider | null): void {
+  testWhatsApp = provider;
+}
+export function activeWhatsAppProvider(): WhatsAppProvider {
+  if (testWhatsApp) return testWhatsApp;
+  const selected = (process.env.WHATSAPP_PROVIDER ?? "").toLowerCase();
+  if (selected === "meta") return metaWhatsApp;
+  if (selected === "twilio") return twilioWhatsApp;
+  return noWhatsApp;
+}
+
 // ---------------------------------------------------------------------------
 // The engine
 // ---------------------------------------------------------------------------
 
 export interface NotifyInput {
   event: NotificationEventName;
-  userId?: string | null; // recipient account; when set, an IN_APP row is created
-  email: string; // recipient address for the EMAIL row
+  userId?: string | null;
+  email: string;
   data: TemplateData;
   bookingId?: string | null;
   flightId?: string | null;
   supportTicketId?: string | null;
+  // Ticket delivery (2026-12-10): PDF attachments for email, and a
+  // WhatsApp attempt to the booking phone. ticketIds records one
+  // delivery row per ticket per channel (one actual send, shared
+  // provider reference) so delivery status is auditable per ticket.
+  attachments?: EmailAttachment[];
+  phone?: string | null;
+  whatsapp?: boolean;
+  ticketIds?: string[];
 }
 
 // Create the notifications for one event and attempt email delivery.
 // Returns the created rows (handy for tests/dispatch counts). NEVER
 // throws — delivery problems land on the email row, not the caller.
-export async function notify(input: NotifyInput): Promise<{ inAppId: string | null; emailId: string | null }> {
+export async function notify(
+  input: NotifyInput,
+): Promise<{ inAppId: string | null; emailId: string | null; whatsappId: string | null }> {
   const { subject, body } = renderTemplate(input.event, input.data);
   let inAppId: string | null = null;
   let emailId: string | null = null;
+  let whatsappId: string | null = null;
+  const ticketIds = input.ticketIds?.length ? input.ticketIds : [null];
+  const phone = normalizePhone(input.phone);
   try {
     if (input.userId) {
       const row = await prisma.notification.create({
         data: {
           userId: input.userId,
           recipientEmail: input.email,
+          recipientPhone: phone,
           channel: "IN_APP",
           event: input.event,
           subject,
           body,
-          status: "SENT", // stored in the recipient's inbox = delivered for this channel
+          status: "SENT",
           sentAt: new Date(),
           bookingId: input.bookingId ?? null,
           flightId: input.flightId ?? null,
@@ -414,68 +638,128 @@ export async function notify(input: NotifyInput): Promise<{ inAppId: string | nu
       });
       inAppId = row.id;
     }
-    const emailRow = await prisma.notification.create({
-      data: {
-        userId: input.userId ?? null,
-        recipientEmail: input.email,
-        channel: "EMAIL",
-        event: input.event,
-        subject,
-        body,
-        status: "QUEUED",
-        bookingId: input.bookingId ?? null,
-        flightId: input.flightId ?? null,
-        supportTicketId: input.supportTicketId ?? null,
-      },
-    });
-    emailId = emailRow.id;
+    // One delivery row per ticket (or one row when not ticket-scoped);
+    // a single actual send updates every row with the same outcome.
+    const mkRows = async (channel: "EMAIL" | "WHATSAPP") => {
+      const rows = [];
+      for (const ticketId of ticketIds) {
+        rows.push(await prisma.notification.create({
+          data: {
+            userId: input.userId ?? null,
+            recipientEmail: input.email,
+            recipientPhone: phone,
+            ticketId,
+            channel,
+            event: input.event,
+            subject,
+            body,
+            status: "QUEUED",
+            bookingId: input.bookingId ?? null,
+            flightId: input.flightId ?? null,
+            supportTicketId: input.supportTicketId ?? null,
+          },
+        }));
+      }
+      return rows;
+    };
+    const settle = async (
+      rows: { id: string }[],
+      data: Record<string, unknown>,
+    ) => {
+      for (const r of rows) await prisma.notification.update({ where: { id: r.id }, data });
+    };
+
+    const emailRows = await mkRows("EMAIL");
+    emailId = emailRows[0].id;
     const provider = activeEmailProvider();
     if (!provider.isConfigured()) {
-      await prisma.notification.update({
-        where: { id: emailRow.id },
-        data: {
-          status: "NOT_CONFIGURED",
-          provider: provider.name,
-          failureReason:
-            "Not sent — no email provider is configured (EMAIL_PROVIDER is unset). Set EMAIL_PROVIDER=resend with EMAIL_API_KEY and EMAIL_FROM to start delivery through Resend (see docs/buyer-handover.md).",
-        },
+      await settle(emailRows, {
+        status: "NOT_CONFIGURED",
+        provider: provider.name,
+        failureReason:
+          "Not sent — no email provider is configured (EMAIL_PROVIDER is unset). Set EMAIL_PROVIDER=resend with EMAIL_API_KEY and EMAIL_FROM to start delivery through Resend (see docs/buyer-handover.md).",
       });
     } else {
       try {
-        const result = await provider.send({ to: input.email, subject, text: body });
-        await prisma.notification.update({
-          where: { id: emailRow.id },
-          data: { status: "SENT", provider: provider.name, providerReference: result.providerReference, sentAt: new Date() },
+        const result = await provider.send({
+          to: input.email, subject, text: body, attachments: input.attachments,
+        });
+        await settle(emailRows, {
+          status: "SENT", provider: provider.name,
+          providerReference: result.providerReference, sentAt: new Date(),
         });
       } catch (e) {
-        await prisma.notification.update({
-          where: { id: emailRow.id },
-          data: {
-            status: "FAILED",
-            provider: provider.name,
-            failureReason: e instanceof Error ? e.message : "Email provider error.",
-          },
+        await settle(emailRows, {
+          status: "FAILED", provider: provider.name,
+          failureReason: e instanceof Error ? e.message : "Email provider error.",
         });
       }
     }
+
+    if (input.whatsapp) {
+      const waRows = await mkRows("WHATSAPP");
+      whatsappId = waRows[0].id;
+      const wa = activeWhatsAppProvider();
+      if (!phone) {
+        await settle(waRows, {
+          status: "NOT_CONFIGURED", provider: wa.name,
+          failureReason: "Not sent — no usable phone number on the booking, so WhatsApp delivery is unavailable for this passenger.",
+        });
+      } else if (!wa.isConfigured()) {
+        await settle(waRows, {
+          status: "NOT_CONFIGURED", provider: wa.name,
+          failureReason:
+            "Not sent — WhatsApp is not configured. Set WHATSAPP_PROVIDER=meta with WHATSAPP_ACCESS_TOKEN + WHATSAPP_PHONE_NUMBER_ID and an approved template (or WHATSAPP_PROVIDER=twilio with its credentials). See docs/e-ticket-delivery.md.",
+        });
+      } else {
+        try {
+          const d = input.data;
+          const result = await wa.send({
+            to: phone,
+            passengerName: d.passengerName ?? "passenger",
+            reference: d.bookingReference ?? "",
+            flightSummary: routeLine(d) || subject,
+            ticketLink: d.ticketLink ?? null,
+            text: body,
+          });
+          await settle(waRows, {
+            status: "SENT", provider: wa.name,
+            providerReference: result.providerReference, sentAt: new Date(),
+          });
+        } catch (e) {
+          await settle(waRows, {
+            status: "FAILED", provider: wa.name,
+            failureReason: e instanceof Error ? e.message : "WhatsApp provider error.",
+          });
+        }
+      }
+    }
   } catch (e) {
-    // The engine must never break the flow that emitted the event.
     console.error("notification write failed:", e);
   }
-  return { inAppId, emailId };
+  return { inAppId, emailId, whatsappId };
 }
 
 // Convenience for the common case: notify a booking's booker about a
 // booking-scoped event. `booking` is any row carrying the standard
 // bookingInclude relations (user, flight, payments, tickets).
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export async function notifyBooking(booking: any, event: NotificationEventName, extra: TemplateData = {}): Promise<void> {
+export async function notifyBooking(
+  booking: any,
+  event: NotificationEventName,
+  extra: TemplateData = {},
+  opts: { attachments?: EmailAttachment[]; whatsapp?: boolean; ticketIds?: string[] } = {},
+): Promise<void> {
   if (!booking?.user?.email) return;
   const payment = booking.payments?.[0] ?? null;
   await notify({
     event,
     userId: booking.userId,
     email: booking.user.email,
+    phone: booking.user.phone ?? null,
+    attachments: opts.attachments,
+    whatsapp: opts.whatsapp,
+    ticketIds: opts.ticketIds,
     bookingId: booking.id,
     flightId: booking.flightId,
     data: {
@@ -523,7 +807,7 @@ export async function dispatchCheckInOpenedNotifications(now = new Date()): Prom
     });
     if (already) continue;
     const before = await prisma.notification.count({ where: { bookingId: b.id, event: "CHECK_IN_OPENED" } });
-    await notifyBooking(b, "CHECK_IN_OPENED");
+    await notifyBooking(b, "CHECK_IN_OPENED", {}, { whatsapp: true });
     const after = await prisma.notification.count({ where: { bookingId: b.id, event: "CHECK_IN_OPENED" } });
     if (after > before) created += 1;
   }
@@ -536,6 +820,8 @@ export function notificationJson(n: any) {
     id: n.id,
     userId: n.userId ?? null,
     recipientEmail: n.recipientEmail,
+    recipientPhone: n.recipientPhone ?? null,
+    ticketId: n.ticketId ?? null,
     channel: n.channel,
     event: n.event,
     subject: n.subject,

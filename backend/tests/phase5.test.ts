@@ -183,11 +183,11 @@ describe("ticketing (Module E)", () => {
   it("serves tickets by booking reference and by ticket number; 404s unknowns", async () => {
     const flight = await createFlight();
     const booking = await book(flight.id, [ADULT]);
-    const list = await request(app).get(`/api/bookings/${booking.reference}/tickets`);
+    const list = await request(app).get(`/api/bookings/${booking.reference}/tickets?lastName=Lovelace`);
     expect(list.status).toBe(200);
     expect(list.body.tickets).toHaveLength(1);
 
-    const one = await request(app).get(`/api/tickets/${booking.tickets[0].ticketNumber}`);
+    const one = await request(app).get(`/api/tickets/${booking.tickets[0].ticketNumber}?lastName=Lovelace`);
     expect(one.status).toBe(200);
     expect(one.body.ticket.ticketNumber).toBe(booking.tickets[0].ticketNumber);
 
@@ -198,7 +198,7 @@ describe("ticketing (Module E)", () => {
   it("generates a real PDF e-ticket for download", async () => {
     const flight = await createFlight();
     const booking = await book(flight.id, [ADULT]);
-    const res = await request(app).get(`/api/tickets/${booking.tickets[0].ticketNumber}/pdf`);
+    const res = await request(app).get(`/api/tickets/${booking.tickets[0].ticketNumber}/pdf?lastName=Lovelace`);
     expect(res.status).toBe(200);
     expect(res.headers["content-type"]).toMatch(/application\/pdf/);
     expect(res.headers["content-disposition"]).toMatch(/attachment/);
@@ -330,12 +330,12 @@ describe("per-passenger check-in & boarding passes (Module F)", () => {
     await markPaid(booking.reference);
     const pid = booking.passengers[0].id;
 
-    const early = await request(app).get(`/api/bookings/${booking.reference}/passengers/${pid}/boarding-pass`);
+    const early = await request(app).get(`/api/bookings/${booking.reference}/passengers/${pid}/boarding-pass?lastName=Lovelace`);
     expect(early.status).toBe(404);
     expect(early.body.error.code).toBe("NOT_CHECKED_IN");
 
     await request(app).post(`/api/bookings/${booking.reference}/passengers/${pid}/check-in`);
-    const res = await request(app).get(`/api/bookings/${booking.reference}/passengers/${pid}/boarding-pass`);
+    const res = await request(app).get(`/api/bookings/${booking.reference}/passengers/${pid}/boarding-pass?lastName=Lovelace`);
     expect(res.status).toBe(200);
     expect(res.body.boardingPass.qrImage.startsWith("data:image/png;base64,")).toBe(true);
     expect(res.body.boardingPass.qrPayload.length).toBeGreaterThan(20);
@@ -360,7 +360,7 @@ describe("check-in payment gate (completion pass, 2026-12-05)", () => {
     expect(res.body.error.code).toBe("PAYMENT_REQUIRED");
 
     // Nothing was checked in and no pass exists.
-    const after = await request(app).get(`/api/bookings/${booking.reference}`);
+    const after = await request(app).get(`/api/bookings/${booking.reference}?lastName=Lovelace`);
     expect(after.body.status).toBe("CONFIRMED");
     expect(after.body.boardingPasses ?? []).toHaveLength(0);
   });
@@ -374,7 +374,7 @@ describe("check-in payment gate (completion pass, 2026-12-05)", () => {
     expect(res.status).toBe(402);
     expect(res.body.error.code).toBe("PAYMENT_REQUIRED");
 
-    const pass = await request(app).get(`/api/bookings/${booking.reference}/passengers/${pid}/boarding-pass`);
+    const pass = await request(app).get(`/api/bookings/${booking.reference}/passengers/${pid}/boarding-pass?lastName=Lovelace`);
     expect(pass.status).toBe(404);
     expect(pass.body.error.code).toBe("NOT_CHECKED_IN");
   });
@@ -389,7 +389,7 @@ describe("check-in payment gate (completion pass, 2026-12-05)", () => {
     expect(ci.status).toBe(200);
     expect(ci.body.status).toBe("CHECKED_IN");
 
-    const pass = await request(app).get(`/api/bookings/${booking.reference}/passengers/${pid}/boarding-pass`);
+    const pass = await request(app).get(`/api/bookings/${booking.reference}/passengers/${pid}/boarding-pass?lastName=Lovelace`);
     expect(pass.status).toBe(200);
     expect(pass.body.boardingPass.qrImage.startsWith("data:image/png;base64,")).toBe(true);
   });
@@ -403,7 +403,7 @@ describe("check-in payment gate (completion pass, 2026-12-05)", () => {
     expect(ci.status).toBe(201);
 
     await markRefunded(booking.reference);
-    const pass = await request(app).get(`/api/bookings/${booking.reference}/passengers/${pid}/boarding-pass`);
+    const pass = await request(app).get(`/api/bookings/${booking.reference}/passengers/${pid}/boarding-pass?lastName=Lovelace`);
     expect(pass.status).toBe(402);
     expect(pass.body.error.code).toBe("PAYMENT_REQUIRED");
   });
@@ -526,7 +526,7 @@ describe("staff boarding validation", () => {
       await request(app).post(`/api/bookings/${b.reference}/passengers/${b.passengers[0].id}/check-in`);
     }
     const passRes = await request(app).get(
-      `/api/bookings/${b1.reference}/passengers/${b1.passengers[0].id}/boarding-pass`,
+      `/api/bookings/${b1.reference}/passengers/${b1.passengers[0].id}/boarding-pass?lastName=Lovelace`,
     );
     await admin(request(app).post("/api/admin/boarding/validate")).send({ payload: passRes.body.boardingPass.qrPayload });
 

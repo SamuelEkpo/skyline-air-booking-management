@@ -193,6 +193,12 @@ export type Ticket = {
   payment: { status: string | null; provider: string | null; collected: boolean };
   validForTravel: boolean;
   validityNote: string;
+  // E-ticket spec (2026-12-10)
+  version?: number;
+  fareClassLabel?: string;
+  boardingGroup?: string;
+  baggage?: { summary: string };
+  airline?: { name: string; slogan: string };
 };
 
 export type BoardingPass = {
@@ -203,6 +209,7 @@ export type BoardingPass = {
   fareClass: string;
   seat: string | null;
   gate: string;
+  boardingGroup?: string;
   boardingAt: string;
   checkedInAt: string;
   boardedAt: string | null;
@@ -299,9 +306,33 @@ export function oauthStartUrl(providerId: string): string {
   return `${API}/api/auth/oauth/${encodeURIComponent(providerId)}/start`;
 }
 
-// Phase 5: direct download URL for a ticket's PDF e-ticket.
-export function ticketPdfUrl(ticketNumber: string): string {
-  return `${API}/api/tickets/${encodeURIComponent(ticketNumber)}/pdf`;
+// Direct download URL for a ticket's PDF e-ticket. Reads are secured
+// (PNR + surname / owner / signed token), so the surname rides along.
+export function ticketPdfUrl(ticketNumber: string, lastName?: string): string {
+  const q = lastName ? `?lastName=${encodeURIComponent(lastName)}` : "";
+  return `${API}/api/tickets/${encodeURIComponent(ticketNumber)}/pdf${q}`;
+}
+
+export function bookingTicketsPdfUrl(reference: string, lastName?: string): string {
+  const q = lastName ? `?lastName=${encodeURIComponent(lastName)}` : "";
+  return `${API}/api/bookings/${encodeURIComponent(reference)}/tickets/pdf${q}`;
+}
+
+export type TicketDelivery = {
+  id: string;
+  channel: string;
+  event: string;
+  status: string;
+  provider: string | null;
+  createdAt: string;
+};
+
+export async function resendTickets(reference: string, lastName: string): Promise<TicketDelivery[]> {
+  const data = await api<{ deliveries: TicketDelivery[] }>(
+    `/api/bookings/${encodeURIComponent(reference)}/tickets/resend`,
+    { method: "POST", body: JSON.stringify({ lastName }) },
+  );
+  return data.deliveries;
 }
 
 // Phase 5: fetch one traveller's boarding pass including the QR image
@@ -309,9 +340,11 @@ export function ticketPdfUrl(ticketNumber: string): string {
 export async function fetchBoardingPass(
   reference: string,
   passengerId: string,
+  lastName?: string,
 ): Promise<BoardingPass> {
+  const q = lastName ? `?lastName=${encodeURIComponent(lastName)}` : "";
   const data = await api<{ boardingPass: BoardingPass }>(
-    `/api/bookings/${encodeURIComponent(reference)}/passengers/${encodeURIComponent(passengerId)}/boarding-pass`,
+    `/api/bookings/${encodeURIComponent(reference)}/passengers/${encodeURIComponent(passengerId)}/boarding-pass${q}`,
   );
   return data.boardingPass;
 }

@@ -12,6 +12,7 @@ import {
   userJson,
   optionalAuth,
   requireAuth,
+  hasValidAdminKey,
 } from "./auth";
 import { requireAdminOrPermission, canonicalRole, hasPermission } from "./rbac";
 import {
@@ -40,13 +41,19 @@ import {
   checkinWindowJson,
   signQrPayload,
   verifyQrPayload,
+  verifyTicketQr,
   qrDataUrl,
   ticketJson,
   boardingPassJson,
   createTicketsForPassengers,
   ensureTickets,
+  reissueTickets,
+  boardingGroupFor,
   buildTicketPdf,
+  buildBookingTicketsPdf,
+  buildBoardingPassPdf,
 } from "./tickets";
+import { deliverTickets, deliverBoardingPass, verifyDownloadToken } from "./delivery";
 import { randomUUID } from "crypto";
 import {
   FARE_CLASSES,
@@ -67,6 +74,7 @@ import {
   validateTravellers,
   seatedCount,
   totalFare,
+  fareBreakdown,
   roundMoney,
   findDuplicateBooking,
   type TravellerInput,
@@ -274,7 +282,24 @@ function bookingJson(b: any) {
       fareClass: p.fareClass,
       fareAmount: money(p.fareAmount),
       seat: p.seat ?? null,
+      gender: p.gender ?? null,
+      nationality: p.nationality ?? null,
+      frequentFlyerNumber: p.frequentFlyerNumber ?? null,
+      specialAssistance: p.specialAssistance ?? null,
+      // passportNumber deliberately never served in booking JSON;
+      // the ticket document shows it masked.
     })),
+    channel: b.channel ?? "WEB",
+    fareBreakdown: {
+      baseFare: b.baseFareAmount != null ? money(b.baseFareAmount) : money(b.totalAmount),
+      taxesAndCharges: b.taxAmount != null ? money(b.taxAmount) : null,
+      serviceCharge: b.serviceChargeAmount != null ? money(b.serviceChargeAmount) : null,
+      total: money(b.totalAmount),
+      currency: b.currency,
+    },
+    emergencyContact: b.emergencyContactName
+      ? { name: b.emergencyContactName, phone: b.emergencyContactPhone ?? null }
+      : null,
     totalAmount: money(b.totalAmount),
     currency: b.currency,
     // Phase 3 check-in state (null until the booking is checked in).
@@ -329,7 +354,7 @@ function bookingJson(b: any) {
 
 const bookingInclude = {
   user: true,
-  flight: { include: { aircraft: true } },
+  flight: { include: { aircraft: true, route: { include: { origin: true, destination: true } } } },
   payments: { orderBy: { createdAt: "desc" as const }, take: 1 },
   // Phase 4: travellers in booking order (lead first).
   // Phase 5: each traveller's ticket and boarding pass ride along so
@@ -813,9 +838,15 @@ app.post("/api/bookings", bookingLimiter, optionalAuth, async (req: Request, res
       where: { id: flightId },
       data: { availableSeats: { decrement: seatsNeeded } },
     });
-    const total = travellers
+    const baseTotal = travellers
       ? totalFare(Number(fresh.price), fareClass, travellers)
       : Math.round(Number(fresh.price) * seatsNeeded * 100) / 100;
+    // Fare breakdown snapshot (e-ticket spec §7): taxes/service are
+    // env-configured policy, default zero — totals unchanged unless
+    // the operator configures rates.
+    const breakdown = fareBreakdown(baseTotal);
+    const total = breakdown.total;
+    const emergency = req.body?.emergencyContact ?? {};
     const created = await tx.booking.create({
       data: {
         reference,
@@ -826,6 +857,12 @@ app.post("/api/bookings", bookingLimiter, optionalAuth, async (req: Request, res
         currency: fresh.currency,
         status: "CONFIRMED",
         fareClass,
+        channel: account ? "WEB_ACCOUNT" : "WEB_GUEST",
+        baseFareAmount: breakdown.baseFare,
+        taxAmount: breakdown.taxesAndCharges,
+        serviceChargeAmount: breakdown.serviceCharge,
+        emergencyContactName: typeof emergency.name === "string" ? emergency.name.trim().slice(0, 80) || null : null,
+        emergencyContactPhone: typeof emergency.phone === "string" ? emergency.phone.trim().slice(0, 30) || null : null,
       },
     });
     // Phase 5: the created traveller rows, collected so their
@@ -844,6 +881,11 @@ app.post("/api/bookings", bookingLimiter, optionalAuth, async (req: Request, res
             fareClass,
             fareAmount: fareFor(Number(fresh.price), fareClass, t.type),
             seat: t.seat ?? null,
+            gender: t.gender ?? null,
+            nationality: t.nationality ?? null,
+            passportNumber: t.passportNumber ?? null,
+            frequentFlyerNumber: t.frequentFlyerNumber ?? null,
+            specialAssistance: t.specialAssistance ?? null,
           },
         });
         createdPassengers.push(bp);
@@ -862,7 +904,7 @@ app.post("/api/bookings", bookingLimiter, optionalAuth, async (req: Request, res
           lastName: user.lastName,
           type: "ADULT",
           fareClass,
-          fareAmount: total,
+          fareAmount: baseTotal,
           seat: null,
         },
       });
@@ -949,17 +991,77 @@ app.post("/api/bookings", bookingLimiter, optionalAuth, async (req: Request, res
   // booking succeeded.
   await Promise.all([
     notifyBooking(booking, "BOOKING_CONFIRMED"),
-    notifyBooking(booking, "TICKET_ISSUED"),
+    // E-ticket delivery (Samuel 2026-12-10): email with PDF attached
+    // + WhatsApp to the booking phone, recorded per ticket.
+    deliverTickets(booking, "TICKET_ISSUED", money),
   ]);
   return res.status(201).json(bookingJson(await bookingWithClasses(booking)));
 });
 
-app.get("/api/bookings/:reference", async (req: Request, res: Response) => {
+
+// ---------------------------------------------------------------------------
+// Secure booking access (e-ticket spec, 2026-12-10). A booking
+// reference alone no longer reads a booking: the caller must be the
+// signed-in owner, staff/admin, hold a signed ticket-download token
+// for this booking's current ticket versions, or supply the lead
+// passenger surname (PNR + surname, the airline-standard lookup).
+// Surname may arrive as ?lastName=, x-passenger-lastname header, or
+// body.lastName. Mismatches answer 404 so references cannot be
+// probed for existence.
+// ---------------------------------------------------------------------------
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function surnameMatches(booking: any, surname: unknown): boolean {
+  if (typeof surname !== "string" || surname.trim().length === 0) return false;
+  const want = surname.trim().toLowerCase();
+  const names = [
+    booking.user?.lastName,
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    ...(booking.passengers ?? []).map((p: any) => p.lastName),
+  ].filter(Boolean).map((n: string) => n.trim().toLowerCase());
+  return names.includes(want);
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function bookingAccessAllowed(req: Request, booking: any): boolean {
+  if (hasValidAdminKey(req)) return true;
+  const auth = req.authUser;
+  if (auth && (auth.id === booking.userId || auth.role !== "PASSENGER")) return true;
+  const surname = req.query.lastName ?? req.header("x-passenger-lastname") ?? req.body?.lastName;
+  if (surnameMatches(booking, surname)) return true;
+  const token = typeof req.query.token === "string" ? req.query.token : null;
+  if (token) {
+    const payload = verifyDownloadToken(token);
+    if (payload && payload.reference === booking.reference) {
+      // Link dies on reissue: every ticket version must still match.
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const current = (booking.tickets ?? []).filter((t: any) => t.status === "ISSUED");
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      if (current.every((t: any) => payload.versions[t.ticketNumber] === (t.version ?? 1))) return true;
+    }
+  }
+  return false;
+}
+
+function denyBookingAccess(res: Response) {
+  return error(res, 404, "BOOKING_NOT_FOUND",
+    "No booking matches that reference and surname. Check both and try again.");
+}
+
+app.get("/api/bookings/:reference", optionalAuth, async (req: Request, res: Response) => {
   const booking = await prisma.booking.findUnique({
     where: { reference: req.params.reference },
     include: bookingInclude,
   });
-  if (!booking) return error(res, 404, "BOOKING_NOT_FOUND", "No booking exists with that reference.");
+  if (!booking || !bookingAccessAllowed(req, booking)) return denyBookingAccess(res);
+  return res.json(bookingJson(await bookingWithClasses(booking)));
+});
+
+// PNR lookup (e-ticket spec): reference + surname, rate-limited.
+app.post("/api/bookings/lookup", bookingLimiter, optionalAuth, async (req: Request, res: Response) => {
+  const reference = typeof req.body?.reference === "string" ? req.body.reference.trim().toUpperCase() : "";
+  if (!reference) return error(res, 400, "VALIDATION_ERROR", "reference is required.");
+  const booking = await prisma.booking.findUnique({ where: { reference }, include: bookingInclude });
+  if (!booking || !bookingAccessAllowed(req, booking)) return denyBookingAccess(res);
   return res.json(bookingJson(await bookingWithClasses(booking)));
 });
 
@@ -1217,6 +1319,7 @@ async function performPassengerCheckIn(booking: any, passenger: any): Promise<Pa
         bookingPassengerId: passenger.id,
         ticketId: ticket.id,
         seat,
+        boardingGroup: boardingGroupFor(passenger.fareClass ?? booking.fareClass, seat),
         gate: gateFor(booking.flight),
         boardingAt: new Date(booking.flight.departureAt.getTime() - 40 * 60000),
         qrPayload,
@@ -1314,6 +1417,10 @@ app.post("/api/bookings/:reference/check-in", async (req: Request, res: Response
     if (!outcome.ok) return error(res, outcome.status, outcome.code, outcome.message);
   }
   const updated = await prisma.booking.findUnique({ where: { id: booking.id }, include: bookingInclude });
+  // Boarding-pass delivery by email + WhatsApp (never blocks check-in).
+  for (const p of updated!.passengers ?? []) {
+    if (p.boardingPass) await deliverBoardingPass(updated!, p);
+  }
   return res.json(bookingJson(await bookingWithClasses(updated!)));
 });
 
@@ -1345,6 +1452,7 @@ app.post("/api/bookings/:reference/passengers/:passengerId/check-in", optionalAu
   const updated = await prisma.booking.findUnique({ where: { id: booking.id }, include: bookingInclude });
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const updatedPassenger = (updated!.passengers ?? []).find((p: any) => p.id === passenger.id)!;
+  await deliverBoardingPass(updated!, updatedPassenger);
   return res.status(201).json({
     boardingPass: boardingPassJson(updatedPassenger.boardingPass, updatedPassenger.ticket, updated!),
     booking: bookingJson(await bookingWithClasses(updated!)),
@@ -1353,12 +1461,12 @@ app.post("/api/bookings/:reference/passengers/:passengerId/check-in", optionalAu
 
 // One traveller's boarding pass, including the QR image (a data URL
 // rendering of the signed payload — a real, scannable QR code).
-app.get("/api/bookings/:reference/passengers/:passengerId/boarding-pass", async (req: Request, res: Response) => {
+app.get("/api/bookings/:reference/passengers/:passengerId/boarding-pass", optionalAuth, async (req: Request, res: Response) => {
   const booking = await prisma.booking.findUnique({
     where: { reference: req.params.reference },
     include: bookingInclude,
   });
-  if (!booking) return error(res, 404, "BOOKING_NOT_FOUND", "No booking exists with that reference.");
+  if (!booking || !bookingAccessAllowed(req, booking)) return denyBookingAccess(res);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const passenger = (booking.passengers ?? []).find((p: any) => p.id === req.params.passengerId);
   if (!passenger) return error(res, 404, "PASSENGER_NOT_FOUND", "No traveller with that id exists on this booking.");
@@ -1375,6 +1483,26 @@ app.get("/api/bookings/:reference/passengers/:passengerId/boarding-pass", async 
       qrImage: await qrDataUrl(passenger.boardingPass.qrPayload),
     },
   });
+});
+
+// Boarding-pass PDF (distinct document; secure link / surname / owner).
+app.get("/api/bookings/:reference/passengers/:passengerId/boarding-pass/pdf", optionalAuth, async (req: Request, res: Response) => {
+  const booking = await prisma.booking.findUnique({
+    where: { reference: req.params.reference },
+    include: bookingInclude,
+  });
+  if (!booking || !bookingAccessAllowed(req, booking)) return denyBookingAccess(res);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const passenger = (booking.passengers ?? []).find((p: any) => p.id === req.params.passengerId);
+  if (!passenger) return error(res, 404, "PASSENGER_NOT_FOUND", "No traveller with that id exists on this booking.");
+  if (!passenger.boardingPass) {
+    return error(res, 404, "NOT_CHECKED_IN", "This traveller has not checked in yet, so no boarding pass exists.");
+  }
+  if (!enforcePaidForCheckIn(booking, res)) return;
+  const pdf = await buildBoardingPassPdf(passenger.boardingPass, passenger.ticket, booking);
+  res.setHeader("Content-Type", "application/pdf");
+  res.setHeader("Content-Disposition", `attachment; filename="skyline-boarding-pass-${booking.reference}.pdf"`);
+  return res.send(pdf);
 });
 
 // ---------------------------------------------------------------------------
@@ -1495,9 +1623,11 @@ app.post("/api/bookings/:reference/modify", optionalAuth, async (req: Request, r
   }
 
   const oldTotal = Number(booking.totalAmount);
-  const newTotal = Math.round(
+  const newBaseTotal = Math.round(
     pricingTypes.reduce((s, t) => s + fareFor(Number(newFlight.price), targetClass, t), 0) * 100,
   ) / 100;
+  const newBreakdown = fareBreakdown(newBaseTotal);
+  const newTotal = newBreakdown.total;
 
   let failure: string | null = null;
   const updated = await prisma.$transaction(async (tx) => {
@@ -1517,7 +1647,7 @@ app.post("/api/bookings/:reference/modify", optionalAuth, async (req: Request, r
         data: {
           seat,
           fareClass: targetClass,
-          fareAmount: legacyShape ? newTotal : fareFor(Number(newFlight.price), targetClass, p.type),
+          fareAmount: legacyShape ? newBaseTotal : fareFor(Number(newFlight.price), targetClass, p.type),
         },
       });
       if (seat) {
@@ -1554,12 +1684,18 @@ app.post("/api/bookings/:reference/modify", optionalAuth, async (req: Request, r
         data: { fareAmount: p.fareAmount, currency: newFlight.currency },
       });
     }
+    // E-ticket reissue (spec): version+1, verificationId rotated —
+    // every previously issued copy fails verification from here.
+    await reissueTickets(tx, booking.id);
     return tx.booking.update({
       where: { id: booking.id },
       data: {
         flightId: newFlight.id,
         fareClass: targetClass,
         totalAmount: newTotal,
+        baseFareAmount: newBreakdown.baseFare,
+        taxAmount: newBreakdown.taxesAndCharges,
+        serviceChargeAmount: newBreakdown.serviceCharge,
         currency: newFlight.currency,
         seat: null, // booking-level check-in seat mirror no longer applies
       },
@@ -1603,6 +1739,7 @@ app.post("/api/bookings/:reference/modify", optionalAuth, async (req: Request, r
     },
   });
 
+  await deliverTickets(updated, "TICKET_REISSUED", money);
   return res.json({
     ...bookingJson(await bookingWithClasses(updated)),
     modification: {
@@ -1637,36 +1774,106 @@ app.post("/api/bookings/:reference/modify", optionalAuth, async (req: Request, r
 
 // All tickets for one booking. Tickets are issued in the booking
 // transaction; ensureTickets covers bookings created before Phase 5.
-app.get("/api/bookings/:reference/tickets", async (req: Request, res: Response) => {
+app.get("/api/bookings/:reference/tickets", optionalAuth, async (req: Request, res: Response) => {
+  const booking = await prisma.booking.findUnique({
+    where: { reference: req.params.reference },
+    include: bookingInclude,
+  });
+  if (!booking || !bookingAccessAllowed(req, booking)) return denyBookingAccess(res);
+  const tickets = await ensureTickets(booking);
+  const fresh = await prisma.booking.findUnique({ where: { id: booking.id }, include: bookingInclude });
+  // Delivery audit per ticket (email/WhatsApp attempts + status).
+  const deliveries = await prisma.notification.findMany({
+    where: { bookingId: booking.id, ticketId: { not: null } },
+    orderBy: { createdAt: "desc" },
+    take: 100,
+  });
+  return res.json({
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    tickets: tickets.map((t: any) => ticketJson(t, fresh!, money)),
+    deliveries: deliveries.map(notificationJson),
+  });
+});
+
+// Combined multi-passenger e-ticket PDF (one page per traveller).
+// This is the secure link sent by email/WhatsApp (signed token), and
+// also answers to surname/owner/staff access like every read here.
+app.get("/api/bookings/:reference/tickets/pdf", optionalAuth, async (req: Request, res: Response) => {
+  const booking = await prisma.booking.findUnique({
+    where: { reference: req.params.reference },
+    include: bookingInclude,
+  });
+  if (!booking || !bookingAccessAllowed(req, booking)) return denyBookingAccess(res);
+  const tickets = await ensureTickets(booking);
+  const fresh = await prisma.booking.findUnique({ where: { id: booking.id }, include: bookingInclude });
+  const pdf = await buildBookingTicketsPdf(tickets, fresh!, money);
+  res.setHeader("Content-Type", "application/pdf");
+  res.setHeader("Content-Disposition", `attachment; filename="skyline-ticket-${booking.reference}.pdf"`);
+  return res.send(pdf);
+});
+
+// Resend tickets by email + WhatsApp (passenger, surname/owner auth).
+app.post("/api/bookings/:reference/tickets/resend", bookingLimiter, optionalAuth, async (req: Request, res: Response) => {
+  const booking = await prisma.booking.findUnique({
+    where: { reference: req.params.reference },
+    include: bookingInclude,
+  });
+  if (!booking || !bookingAccessAllowed(req, booking)) return denyBookingAccess(res);
+  if (booking.status === "CANCELLED") {
+    return error(res, 409, "BOOKING_CANCELLED", "This booking is cancelled; its tickets are void and cannot be resent.");
+  }
+  await ensureTickets(booking);
+  const fresh = await prisma.booking.findUnique({ where: { id: booking.id }, include: bookingInclude });
+  await deliverTickets(fresh!, "TICKET_ISSUED", money);
+  const deliveries = await prisma.notification.findMany({
+    where: { bookingId: booking.id, ticketId: { not: null } },
+    orderBy: { createdAt: "desc" },
+    take: 20,
+  });
+  return res.json({ resent: true, deliveries: deliveries.map(notificationJson) });
+});
+
+// Admin resend (staff).
+app.post("/api/admin/bookings/:reference/tickets/resend", requireAdminOrPermission("tickets:read"), async (req: Request, res: Response) => {
   const booking = await prisma.booking.findUnique({
     where: { reference: req.params.reference },
     include: bookingInclude,
   });
   if (!booking) return error(res, 404, "BOOKING_NOT_FOUND", "No booking exists with that reference.");
-  const tickets = await ensureTickets(booking);
+  if (booking.status === "CANCELLED") {
+    return error(res, 409, "BOOKING_CANCELLED", "This booking is cancelled; its tickets are void and cannot be resent.");
+  }
+  await ensureTickets(booking);
   const fresh = await prisma.booking.findUnique({ where: { id: booking.id }, include: bookingInclude });
-  return res.json({
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    tickets: tickets.map((t: any) => ticketJson(t, fresh!, money)),
+  await deliverTickets(fresh!, "TICKET_ISSUED", money);
+  const { actor, actorRole } = auditActor(req);
+  await recordAudit({ actor, actorRole, action: "tickets.resend", entity: "Booking", entityId: booking.id, metadata: { reference: booking.reference } });
+  const deliveries = await prisma.notification.findMany({
+    where: { bookingId: booking.id, ticketId: { not: null } },
+    orderBy: { createdAt: "desc" },
+    take: 20,
   });
+  return res.json({ resent: true, deliveries: deliveries.map(notificationJson) });
 });
 
 // One ticket by number, with its full derived content.
-app.get("/api/tickets/:ticketNumber", async (req: Request, res: Response) => {
+app.get("/api/tickets/:ticketNumber", optionalAuth, async (req: Request, res: Response) => {
   const ticket = await prisma.ticket.findUnique({ where: { ticketNumber: req.params.ticketNumber } });
   if (!ticket) return error(res, 404, "TICKET_NOT_FOUND", "No ticket exists with that number.");
   const booking = await prisma.booking.findUnique({ where: { id: ticket.bookingId }, include: bookingInclude });
-  return res.json({ ticket: ticketJson(ticket, booking!, money) });
+  if (!booking || !bookingAccessAllowed(req, booking)) return denyBookingAccess(res);
+  return res.json({ ticket: ticketJson(ticket, booking, money) });
 });
 
 // The downloadable PDF e-ticket for one ticket (generated on demand
 // with pdfkit; the traveller's boarding-pass QR is embedded once
 // they have checked in).
-app.get("/api/tickets/:ticketNumber/pdf", async (req: Request, res: Response) => {
+app.get("/api/tickets/:ticketNumber/pdf", optionalAuth, async (req: Request, res: Response) => {
   const ticket = await prisma.ticket.findUnique({ where: { ticketNumber: req.params.ticketNumber } });
   if (!ticket) return error(res, 404, "TICKET_NOT_FOUND", "No ticket exists with that number.");
   const booking = await prisma.booking.findUnique({ where: { id: ticket.bookingId }, include: bookingInclude });
-  const pdf = await buildTicketPdf(ticket, booking!, money);
+  if (!booking || !bookingAccessAllowed(req, booking)) return denyBookingAccess(res);
+  const pdf = await buildTicketPdf(ticket, booking, money);
   res.setHeader("Content-Type", "application/pdf");
   res.setHeader("Content-Disposition", `attachment; filename="skyline-ticket-${ticket.ticketNumber}.pdf"`);
   return res.send(pdf);
@@ -2595,6 +2802,52 @@ app.post("/api/admin/boarding/validate", requireAdminOrPermission("boarding:vali
   return res.json({ validated: true, boardingPass: boardingPassJson(updated, ticket, fresh!) });
 });
 
+
+// Staff e-ticket verification (spec §8): scan the ticket QR (or type
+// ticketNumber + reference). Signature AND database row must agree —
+// cancelled (VOID) and reissued (old version/verificationId) tickets
+// fail. This verifies the ticket; boarding itself stays with
+// /api/admin/boarding/validate.
+app.post("/api/admin/tickets/verify", requireAdminOrPermission("boarding:validate"), async (req: Request, res: Response) => {
+  const { payload, ticketNumber, reference } = req.body ?? {};
+  const { actor, actorRole } = auditActor(req);
+  const reject = async (status: number, code: string, message: string, entityId?: string) => {
+    await recordAudit({ actor, actorRole, action: "tickets.verify.rejected", entity: "Ticket", entityId, metadata: { reason: code } });
+    return error(res, status, code, message);
+  };
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let ticket: any = null;
+  if (typeof payload === "string" && payload.length > 0) {
+    const decoded = verifyTicketQr(payload);
+    if (!decoded) return reject(400, "INVALID_QR", "This ticket QR could not be verified. It may be forged, damaged or expired.");
+    ticket = await prisma.ticket.findUnique({ where: { ticketNumber: decoded.ticketNumber } });
+    if (!ticket) return reject(404, "TICKET_NOT_FOUND", "No ticket matches this QR code.");
+    if (ticket.verificationId !== decoded.verificationId || (ticket.version ?? 1) !== decoded.version) {
+      return reject(409, "TICKET_REISSUED", "This copy of the ticket was superseded by a reissue and is no longer valid. Ask the passenger for the current ticket.", ticket.id);
+    }
+    const booking0 = await prisma.booking.findUnique({ where: { id: ticket.bookingId } });
+    if (!booking0 || booking0.reference !== decoded.reference) {
+      return reject(400, "REFERENCE_MISMATCH", "This QR code does not match the booking it claims to belong to.", ticket.id);
+    }
+  } else if (typeof ticketNumber === "string" && typeof reference === "string") {
+    ticket = await prisma.ticket.findUnique({ where: { ticketNumber } });
+    if (!ticket) return reject(404, "TICKET_NOT_FOUND", "No ticket exists with that number.");
+    const booking0 = await prisma.booking.findUnique({ where: { id: ticket.bookingId } });
+    if (!booking0 || booking0.reference !== reference) {
+      return reject(400, "REFERENCE_MISMATCH", "That ticket number and booking reference do not belong together.", ticket.id);
+    }
+  } else {
+    return error(res, 400, "VALIDATION_ERROR", "Provide either payload (the scanned ticket QR) or ticketNumber + reference.");
+  }
+  const booking = await prisma.booking.findUnique({ where: { id: ticket.bookingId }, include: bookingInclude });
+  if (ticket.status === "VOID" || booking!.status === "CANCELLED") {
+    return reject(409, "TICKET_VOID", "This ticket was voided when its booking was cancelled. It is not valid for travel.", ticket.id);
+  }
+  const json = ticketJson(ticket, booking!, money);
+  await recordAudit({ actor, actorRole, action: "tickets.verify", entity: "Ticket", entityId: ticket.id, metadata: { ticketNumber: ticket.ticketNumber, validForTravel: json.validForTravel } });
+  return res.json({ verified: true, validForTravel: json.validForTravel, ticket: json });
+});
+
 // Staff monitoring list for one flight (Module F: checked-in/boarded
 // monitoring): every boarding pass issued for the flight, with its
 // boarded state, plus the counts. A permission-gated read of
@@ -3307,7 +3560,7 @@ app.post("/api/admin/flights/:id/status", requireAdminOrPermission("flights:stat
     include: bookingInclude,
   });
   for (const b of affected) {
-    await notifyBooking(b, "FLIGHT_STATUS_CHANGED", { fromStatus: existing.status, toStatus: to });
+    await notifyBooking(b, "FLIGHT_STATUS_CHANGED", { fromStatus: existing.status, toStatus: to }, { whatsapp: true });
   }
   return res.json(flightJson(flight));
 });

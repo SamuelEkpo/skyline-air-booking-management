@@ -264,7 +264,7 @@ describe("stub provider (default, no gateway configured)", () => {
     expect(verify.body.applied).toBe(false);
     expect(verify.body.payment.status).toBe("PENDING");
 
-    const tickets = await request(app).get(`/api/bookings/${b.reference}/tickets`);
+    const tickets = await request(app).get(`/api/bookings/${b.reference}/tickets?lastName=Er`);
     expect(tickets.body.tickets[0].validForTravel).toBe(false);
     expect(tickets.body.tickets[0].payment.collected).toBe(false);
   });
@@ -350,7 +350,7 @@ describe("Paystack flow (local stub gateway)", () => {
       expect(state.body.payment.providerReference).toBe(providerReference);
       expect(state.body.payment.paidAt).toBeTruthy();
 
-      const tickets = await request(app).get(`/api/bookings/${b.reference}/tickets`);
+      const tickets = await request(app).get(`/api/bookings/${b.reference}/tickets?lastName=Er`);
       expect(tickets.body.tickets[0].validForTravel).toBe(true);
       expect(tickets.body.tickets[0].payment.collected).toBe(true);
 

@@ -91,7 +91,7 @@ describe("booking flow", () => {
         seats: 1,
         passenger: { firstName: "Ben", lastName: "Example", email: "ben@example.com" },
       });
-    const res = await request(app).get(`/api/bookings/${created.body.reference}`);
+    const res = await request(app).get(`/api/bookings/${created.body.reference}?lastName=Example`);
     expect(res.status).toBe(200);
     expect(res.body.reference).toBe(created.body.reference);
     expect(res.body.passenger.email).toBe("ben@example.com");
