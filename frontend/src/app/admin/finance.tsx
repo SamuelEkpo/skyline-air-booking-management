@@ -23,6 +23,8 @@ import {
   formatDate,
   formatMoney,
 } from "../../lib/api";
+import styles from "./admin.module.css";
+import { TableControls, useTable } from "./table-controls";
 
 function payBadge(status: string) {
   const cls =
@@ -34,10 +36,9 @@ function payBadge(status: string) {
   return <span className={`badge ${cls}`}>{status}</span>;
 }
 
-const inputStyle = { width: "100%" } as const;
-
 export default function FinanceSection() {
   const [visible, setVisible] = useState(false);
+  const [checked, setChecked] = useState(false);
   const [summary, setSummary] = useState<FinanceSummary | null>(null);
   const [revenue, setRevenue] = useState<RevenueRow[]>([]);
   const [payments, setPayments] = useState<LedgerPayment[]>([]);
@@ -58,8 +59,10 @@ export default function FinanceSection() {
     } catch {
       // No finance:read on this credential — the section stays hidden.
       setVisible(false);
+      setChecked(true);
       return;
     }
+    setChecked(true);
     // The remaining reads ride along; each failure just empties its
     // table (the summary gate above is what controls visibility).
     try {
@@ -144,23 +147,34 @@ export default function FinanceSection() {
     });
   }
 
-  if (!visible || !summary) return null;
+  const paymentsTable = useTable(payments, (x) => `${x.bookingReference} ${x.passenger.name} ${x.passenger.email} ${x.flight.flightNumber} ${x.status} ${x.provider ?? ""}`, (x) => x.status);
+  const refundsTable = useTable(refunds, (x) => `${x.bookingReference ?? x.bookingId} ${x.reason} ${x.status} ${x.requestedBy}`, (x) => x.status);
+  const expensesTable = useTable(expenses, (x) => `${x.category} ${x.note ?? ""} ${x.createdBy}`);
+
+  if (!visible || !summary) {
+    return checked ? (
+      <div className={styles.empty}>
+        <b>Finance not available to this credential.</b> The finance:read permission is required;
+        the API enforces it on every request.
+      </div>
+    ) : null;
+  }
 
   const currencies = Object.entries(summary.currencies);
 
   return (
     <>
-      <section className="table-wrap" style={{ paddingBottom: "1.1rem" }}>
-        <h3>Finance (Phase 6)</h3>
-        <div style={{ padding: "0.4rem 1.2rem 0" }}>
+      <section className={`table-wrap ${styles.padB}`}>
+        <h3>Finance summary (Module J)</h3>
+        <div className={styles.padTop}>
           {summary.provider.active === "STUB" ? (
-            <p style={{ color: "var(--muted)" }}>
+            <p className={styles.muted}>
               <strong>No payment gateway is configured.</strong> Payments run on the stub provider: bookings are
-              recorded as unpaid, no money is collected, and tickets stay invalid for travel. Configure{" "}
-              <code>PAYSTACK_SECRET_KEY</code> on the backend to enable Paystack checkout.
+              recorded as unpaid and no money is collected. Where Flutterwave is configured it runs on
+              TEST keys, so test payments are never collected revenue either.
             </p>
           ) : (
-            <p style={{ color: "var(--muted)" }}>
+            <p className={styles.muted}>
               Active payment provider: <strong>{summary.provider.active}</strong>. A payment counts as collected
               revenue only after the provider confirms it (verified webhook or server-side verification).
             </p>
@@ -169,10 +183,10 @@ export default function FinanceSection() {
           {error && <p className="error">{error}</p>}
         </div>
         {currencies.length === 0 && (
-          <p style={{ padding: "0 1.2rem", color: "var(--muted)" }}>No payments, refunds or expenses recorded yet.</p>
+          <p className={styles.mutedPad}>No payments, refunds or expenses recorded yet.</p>
         )}
         {currencies.map(([currency, c]) => (
-          <div key={currency} className="stat-grid" style={{ padding: "0.6rem 1.2rem 0" }}>
+          <div key={currency} className={`stat-grid ${styles.padGrid}`}>
             {[
               { label: `Collected revenue (${currency})`, value: formatMoney(c.collectedRevenue, currency), sub: "payments verified PAID" },
               { label: `Refunds processed (${currency})`, value: formatMoney(c.refundsProcessed, currency), sub: "money returned to passengers" },
@@ -193,11 +207,11 @@ export default function FinanceSection() {
       <section className="table-wrap">
         <h3>Revenue by route</h3>
         {revenue.length === 0 ? (
-          <p style={{ padding: "0 1.2rem 1rem", color: "var(--muted)" }}>No collected revenue yet — only verified PAID payments count.</p>
+          <p className={styles.padXb}>No collected revenue yet — only verified PAID payments count.</p>
         ) : (
-          <table>
+          <table className="data">
             <thead>
-              <tr><th>Route</th><th>Currency</th><th>Payments</th><th>Collected</th></tr>
+              <tr><th scope="col">Route</th><th scope="col">Currency</th><th scope="col">Payments</th><th scope="col">Collected</th></tr>
             </thead>
             <tbody>
               {revenue.map((r) => (
@@ -215,19 +229,20 @@ export default function FinanceSection() {
 
       <section className="table-wrap">
         <h3>Payment ledger</h3>
+        {payments.length > 0 && <TableControls id="payments" label="payments" table={paymentsTable} />}
         {payments.length === 0 ? (
-          <p style={{ padding: "0 1.2rem 1rem", color: "var(--muted)" }}>No payments recorded yet.</p>
+          <p className={styles.padXb}>No payments recorded yet.</p>
         ) : (
-          <table>
+          <table className="data">
             <thead>
-              <tr><th>Booking</th><th>Passenger</th><th>Flight</th><th>Amount</th><th>Status</th><th>Provider</th><th>Paid at</th></tr>
+              <tr><th scope="col">Booking</th><th scope="col">Passenger</th><th scope="col">Flight</th><th scope="col">Amount</th><th scope="col">Status</th><th scope="col">Provider</th><th scope="col">Paid at</th></tr>
             </thead>
             <tbody>
-              {payments.map((p) => (
+              {paymentsTable.paged.map((p) => (
                 <tr key={p.id}>
                   <td>{p.bookingReference}</td>
-                  <td>{p.passenger.name}<br /><span style={{ color: "var(--muted)" }}>{p.passenger.email}</span></td>
-                  <td>{p.flight.flightNumber}<br /><span style={{ color: "var(--muted)" }}>{p.flight.route}</span></td>
+                  <td>{p.passenger.name}<br /><span className={styles.muted}>{p.passenger.email}</span></td>
+                  <td>{p.flight.flightNumber}<br /><span className={styles.muted}>{p.flight.route}</span></td>
                   <td>{formatMoney(p.amount, p.currency)}</td>
                   <td>{payBadge(p.status)}</td>
                   <td>{p.provider ?? "—"}</td>
@@ -239,31 +254,32 @@ export default function FinanceSection() {
         )}
       </section>
 
-      <section className="table-wrap" style={{ paddingBottom: "1.1rem" }}>
+      <section className={`table-wrap ${styles.padB}`}>
         <h3>Refunds</h3>
-        <form onSubmit={requestRefund} style={{ display: "grid", gap: "0.6rem", padding: "0 1.2rem 1rem", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))" }}>
-          <label>Booking reference
-            <input style={inputStyle} required value={refundForm.bookingReference} onChange={(e) => setRefundForm({ ...refundForm, bookingReference: e.target.value })} placeholder="SKY-XXXXXX" />
+        {refunds.length > 0 && <TableControls id="refunds" label="refunds" table={refundsTable} />}
+        <form className={styles.formGrid180} onSubmit={requestRefund}>
+          <label className="field">Booking reference
+            <input required value={refundForm.bookingReference} onChange={(e) => setRefundForm({ ...refundForm, bookingReference: e.target.value })} placeholder="SKY-XXXXXX" />
           </label>
-          <label>Reason
-            <input style={inputStyle} required value={refundForm.reason} onChange={(e) => setRefundForm({ ...refundForm, reason: e.target.value })} placeholder="Why is money going back?" />
+          <label className="field">Reason
+            <input required value={refundForm.reason} onChange={(e) => setRefundForm({ ...refundForm, reason: e.target.value })} placeholder="Why is money going back?" />
           </label>
-          <label>Amount (blank = full remainder)
-            <input style={inputStyle} type="number" min="0" step="0.01" value={refundForm.amount} onChange={(e) => setRefundForm({ ...refundForm, amount: e.target.value })} />
+          <label className="field">Amount (blank = full remainder)
+            <input type="number" min="0" step="0.01" value={refundForm.amount} onChange={(e) => setRefundForm({ ...refundForm, amount: e.target.value })} />
           </label>
-          <div style={{ alignSelf: "end" }}>
-            <button type="submit" disabled={busy}>Request refund</button>
+          <div className={styles.alignEnd}>
+            <button type="submit" className="btn btn-primary btn-sm" disabled={busy}>Request refund</button>
           </div>
         </form>
         {refunds.length === 0 ? (
-          <p style={{ padding: "0 1.2rem", color: "var(--muted)" }}>No refunds recorded yet. Cancelling a paid booking requests one automatically.</p>
+          <p className={styles.mutedPad}>No refunds recorded yet. Cancelling a paid booking requests one automatically.</p>
         ) : (
-          <table>
+          <table className="data">
             <thead>
-              <tr><th>Booking</th><th>Amount</th><th>Reason</th><th>Status</th><th>Requested by</th><th>Action</th></tr>
+              <tr><th scope="col">Booking</th><th scope="col">Amount</th><th scope="col">Reason</th><th scope="col">Status</th><th scope="col">Requested by</th><th scope="col">Action</th></tr>
             </thead>
             <tbody>
-              {refunds.map((r) => (
+              {refundsTable.paged.map((r) => (
                 <tr key={r.id}>
                   <td>{r.bookingReference ?? r.bookingId}</td>
                   <td>{formatMoney(r.amount, r.currency)}</td>
@@ -272,12 +288,12 @@ export default function FinanceSection() {
                   <td>{r.requestedBy}</td>
                   <td>
                     {r.status === "REQUESTED" ? (
-                      <span style={{ display: "inline-flex", gap: "0.4rem" }}>
-                        <button type="button" disabled={busy} onClick={() => void approveRefund(r.id)}>Approve &amp; pay out</button>
-                        <button type="button" disabled={busy} onClick={() => void rejectRefund(r.id)}>Reject</button>
+                      <span className={styles.inlineFlex}>
+                        <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => void approveRefund(r.id)}>Approve &amp; pay out</button>
+                        <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void rejectRefund(r.id)}>Reject</button>
                       </span>
                     ) : (
-                      <span style={{ color: "var(--muted)" }}>{r.approvedBy ?? "—"}</span>
+                      <span className={styles.muted}>{r.approvedBy ?? "—"}</span>
                     )}
                   </td>
                 </tr>
@@ -287,31 +303,32 @@ export default function FinanceSection() {
         )}
       </section>
 
-      <section className="table-wrap" style={{ paddingBottom: "1.1rem" }}>
+      <section className={`table-wrap ${styles.padB}`}>
         <h3>Operating expenses</h3>
-        <form onSubmit={addExpense} style={{ display: "grid", gap: "0.6rem", padding: "0 1.2rem 1rem", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))" }}>
-          <label>Category
-            <input style={inputStyle} required value={expenseForm.category} onChange={(e) => setExpenseForm({ ...expenseForm, category: e.target.value })} placeholder="FUEL, MAINTENANCE, SALARIES…" />
+        {expenses.length > 0 && <TableControls id="expenses" label="expenses" table={expensesTable} />}
+        <form className={styles.formGrid180} onSubmit={addExpense}>
+          <label className="field">Category
+            <input required value={expenseForm.category} onChange={(e) => setExpenseForm({ ...expenseForm, category: e.target.value })} placeholder="FUEL, MAINTENANCE, SALARIES…" />
           </label>
-          <label>Amount (NGN)
-            <input style={inputStyle} required type="number" min="0" step="0.01" value={expenseForm.amount} onChange={(e) => setExpenseForm({ ...expenseForm, amount: e.target.value })} />
+          <label className="field">Amount (NGN)
+            <input required type="number" min="0" step="0.01" value={expenseForm.amount} onChange={(e) => setExpenseForm({ ...expenseForm, amount: e.target.value })} />
           </label>
-          <label>Note
-            <input style={inputStyle} value={expenseForm.note} onChange={(e) => setExpenseForm({ ...expenseForm, note: e.target.value })} />
+          <label className="field">Note
+            <input value={expenseForm.note} onChange={(e) => setExpenseForm({ ...expenseForm, note: e.target.value })} />
           </label>
-          <div style={{ alignSelf: "end" }}>
-            <button type="submit" disabled={busy}>Record expense</button>
+          <div className={styles.alignEnd}>
+            <button type="submit" className="btn btn-primary btn-sm" disabled={busy}>Record expense</button>
           </div>
         </form>
         {expenses.length === 0 ? (
-          <p style={{ padding: "0 1.2rem", color: "var(--muted)" }}>No expenses recorded yet.</p>
+          <p className={styles.mutedPad}>No expenses recorded yet.</p>
         ) : (
-          <table>
+          <table className="data">
             <thead>
-              <tr><th>Date</th><th>Category</th><th>Amount</th><th>Note</th><th>Recorded by</th></tr>
+              <tr><th scope="col">Date</th><th scope="col">Category</th><th scope="col">Amount</th><th scope="col">Note</th><th scope="col">Recorded by</th></tr>
             </thead>
             <tbody>
-              {expenses.map((x) => (
+              {expensesTable.paged.map((x) => (
                 <tr key={x.id}>
                   <td>{formatDate(x.date)}</td>
                   <td>{x.category}</td>

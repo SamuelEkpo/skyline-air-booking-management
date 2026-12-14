@@ -13,7 +13,6 @@ import {
   fareClassLabel,
   FARE_CLASSES,
   fetchAirports,
-  fetchBoardingPass,
   formatDate,
   formatMoney,
   formatTime,
@@ -23,6 +22,9 @@ import {
   FALLBACK_AIRPORTS,
 } from "../../lib/api";
 import { useEffect } from "react";
+import BoardingPassCard from "../../components/BoardingPass";
+import { destinationImage } from "../../lib/images";
+import styles from "./manage.module.css";
 
 // Where payNow() leaves the booking reference just before redirecting
 // to the provider's hosted checkout. The gateway's return URL carries
@@ -32,96 +34,6 @@ import { useEffect } from "react";
 // (not localStorage): the stash belongs to this tab's checkout
 // session and dies with it.
 const PAY_RETURN_REF_KEY = "skyline.pendingPaymentRef";
-
-// Phase 5 — per-traveller boarding pass. The QR image is a real,
-// scannable code rendered server-side from the pass's signed
-// verification payload (see /api/bookings/:ref/passengers/:id/
-// boarding-pass); gate staff verify the same payload when it is
-// scanned. The Phase 3 decorative SVG is gone.
-function BoardingPassCard({ booking, pass }: { booking: Booking; pass: BoardingPass }) {
-  const [qrImage, setQrImage] = useState<string | null>(pass.qrImage ?? null);
-  const passengerId = pass.passenger?.id;
-  useEffect(() => {
-    if (qrImage || !passengerId) return;
-    let live = true;
-    fetchBoardingPass(booking.reference, passengerId, booking.passenger.lastName)
-      .then((full) => {
-        if (live) setQrImage(full.qrImage ?? null);
-      })
-      .catch(() => {
-        /* the ticket number below still identifies the pass */
-      });
-    return () => {
-      live = false;
-    };
-  }, [booking.reference, passengerId, qrImage]);
-
-  const f = pass.flight;
-  return (
-    <div className="boarding-pass">
-      <div className="boarding-pass-main">
-        <div className="boarding-pass-head">
-          <strong style={{ letterSpacing: "0.08em" }}>BOARDING PASS</strong>
-          <span className="badge badge-sky">{f.airline}</span>
-        </div>
-        <div className="boarding-pass-route">
-          <span className="code">{f.origin}</span>
-          <span className="arrow">✈</span>
-          <span className="code">{f.destination}</span>
-        </div>
-        <div className="boarding-pass-grid">
-          <div>
-            <div className="bp-label">Passenger</div>
-            <div className="bp-value">
-              {pass.passenger
-                ? `${pass.passenger.lastName.toUpperCase()}/${pass.passenger.firstName.toUpperCase()}`
-                : "—"}
-            </div>
-          </div>
-          <div>
-            <div className="bp-label">Flight</div>
-            <div className="bp-value">{f.flightNumber}</div>
-          </div>
-          <div>
-            <div className="bp-label">Date</div>
-            <div className="bp-value">{formatDate(f.departureAt)}</div>
-          </div>
-          <div>
-            <div className="bp-label">Boards</div>
-            <div className="bp-value">{formatTime(pass.boardingAt)}</div>
-          </div>
-          <div>
-            <div className="bp-label">Departs</div>
-            <div className="bp-value">{formatTime(f.departureAt)}</div>
-          </div>
-          <div>
-            <div className="bp-label">Ticket</div>
-            <div className="bp-value">{pass.ticketNumber ?? "—"}</div>
-          </div>
-        </div>
-      </div>
-      <div className="boarding-pass-stub">
-        <div>
-          <div className="bp-label" style={{ fontSize: "0.72rem", textTransform: "uppercase", letterSpacing: "0.08em", color: "var(--muted)" }}>Seat</div>
-          <div className="bp-seat">{pass.seat ?? "Lap"}</div>
-        </div>
-        <div>
-          <div className="bp-label" style={{ fontSize: "0.72rem", textTransform: "uppercase", letterSpacing: "0.08em", color: "var(--muted)" }}>Gate</div>
-          <div className="bp-value" style={{ fontWeight: 800, fontSize: "1.15rem" }}>{pass.gate}</div>
-        </div>
-        {qrImage ? (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img className="bp-qr" width={104} height={104} src={qrImage} alt="Boarding pass QR code — present at the gate" />
-        ) : (
-          <span style={{ fontSize: "0.72rem", color: "var(--muted)" }}>QR loading…</span>
-        )}
-        <span style={{ fontSize: "0.72rem", color: "var(--muted)" }}>
-          {pass.boardedAt ? `Boarded ✓ ${formatTime(pass.boardedAt)}` : "Checked in ✓"}
-        </span>
-      </div>
-    </div>
-  );
-}
 
 export default function ManagePage() {
   const [airports, setAirports] = useState<Airport[]>(FALLBACK_AIRPORTS);
@@ -485,11 +397,11 @@ export default function ManagePage() {
   const f = booking?.flight;
 
   return (
-    <main className="container">
+    <main className="container" id="main">
       <h1 className="page-title">Manage your booking</h1>
       <p className="page-sub">Enter your booking reference (it looks like SKY-7K2QX9) and the lead passenger surname.</p>
 
-      <form className="panel" style={{ marginTop: 0 }} onSubmit={lookup}>
+      <form className={`panel ${styles.lookupPanel}`} onSubmit={lookup}>
         <div className="form-grid">
           <label className="field">
             Booking reference
@@ -498,7 +410,7 @@ export default function ManagePage() {
               onChange={(e) => setReference(e.target.value.toUpperCase())}
               placeholder="SKY-XXXXXX"
               required
-              style={{ letterSpacing: "0.06em" }}
+              className={styles.refInput}
             />
           </label>
           <label className="field">
@@ -535,15 +447,34 @@ export default function ManagePage() {
       )}
 
       {booking && f && (
-        <section className="panel">
-          <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: "0.6rem", alignItems: "center" }}>
-            <h2 style={{ margin: 0 }}>{booking.reference}</h2>
-            <span className={`badge ${booking.status === "CONFIRMED" || booking.status === "CHECKED_IN" ? "badge-green" : booking.status === "CANCELLED" ? "badge-red" : "badge-amber"}`}>
-              {booking.status === "CHECKED_IN" ? "CHECKED IN" : booking.status}
-            </span>
+        <section className={`panel ${styles.tripCard}`}>
+          <div className={styles.tripHead}>
+            {/* eslint-disable-next-line @next/next/no-img-element -- SVG illustration asset */}
+            <img
+              className={styles.tripHeadImg}
+              src={destinationImage(f.destination, airportCity(airports, f.destination)).src}
+              alt={destinationImage(f.destination, airportCity(airports, f.destination)).alt}
+              width={1200}
+              height={400}
+              loading="lazy"
+              decoding="async"
+            />
+            <div className={styles.tripHeadRow}>
+              <div>
+                <h2 className={styles.tripRef}>{booking.reference}</h2>
+                <span className={styles.tripRoute}>
+                  {airportCity(airports, f.origin)} → {airportCity(airports, f.destination)} ·{" "}
+                  {formatDate(f.departureAt)}
+                </span>
+              </div>
+              <span className={`badge ${styles.chip} ${booking.status === "CONFIRMED" || booking.status === "CHECKED_IN" ? "badge-green" : booking.status === "CANCELLED" ? "badge-red" : "badge-amber"}`}>
+                {booking.status === "CHECKED_IN" ? "CHECKED IN" : booking.status}
+              </span>
+            </div>
           </div>
+          <div className={styles.tripBody}>
 
-          <div className="flight-main" style={{ marginTop: "1.1rem" }}>
+          <div className={`flight-main ${styles.flightMain}`}>
             <div className="time-block">
               <div className="time">{formatTime(f.departureAt)}</div>
               <div className="code">{f.origin}</div>
@@ -561,7 +492,7 @@ export default function ManagePage() {
             </div>
           </div>
 
-          <dl className="detail-list" style={{ marginLeft: 0 }}>
+          <dl className={`detail-list ${styles.detailList}`}>
             <dt>Passenger</dt>
             <dd>
               {booking.passenger.firstName} {booking.passenger.lastName} ({booking.passenger.email})
@@ -572,7 +503,7 @@ export default function ManagePage() {
               <>
                 <dt>Travellers</dt>
                 <dd>
-                  <ul style={{ margin: 0, paddingLeft: "1.1rem" }}>
+                  <ul className={styles.plainList}>
                     {booking.passengers.map((p) => (
                       <li key={p.id}>
                         {p.firstName} {p.lastName} — {p.type.charAt(0) + p.type.slice(1).toLowerCase()}
@@ -605,7 +536,7 @@ export default function ManagePage() {
                   )}
                   {(booking.payment.status === "PENDING" || booking.payment.status === "FAILED") &&
                     booking.status !== "CANCELLED" && (
-                      <div style={{ marginTop: "0.5rem", display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+                      <div className={styles.payActions}>
                         <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => void payNow()}>
                           Pay now
                         </button>
@@ -625,7 +556,7 @@ export default function ManagePage() {
               <>
                 <dt>E-tickets</dt>
                 <dd>
-                  <ul style={{ margin: 0, paddingLeft: "1.1rem" }}>
+                  <ul className={styles.plainList}>
                     {booking.tickets.map((t) => (
                       <li key={t.ticketNumber}>
                         <strong>{t.ticketNumber}</strong>
@@ -646,11 +577,11 @@ export default function ManagePage() {
                       </li>
                     ))}
                   </ul>
-                  <span style={{ color: "var(--muted)", fontSize: "0.85rem" }}>
+                  <span className={styles.mutedSmall}>
                     {booking.tickets[0]?.validityNote}
                     {booking.tickets[0]?.baggage ? ` Baggage: ${booking.tickets[0].baggage.summary}.` : ""}
                   </span>
-                  <div style={{ marginTop: "0.5rem", display: "flex", gap: "0.8rem", flexWrap: "wrap" }}>
+                  <div className={styles.ticketActions}>
                     <a className="linklike" href={bookingTicketsPdfUrl(booking.reference, booking.passenger.lastName)}>
                       Download all tickets (PDF)
                     </a>
@@ -694,9 +625,9 @@ export default function ManagePage() {
           </dl>
 
           {(booking.status === "CONFIRMED" || booking.status === "CHECKED_IN") && (
-            <div style={{ marginTop: "1.2rem" }}>
-              <h3 style={{ margin: "0 0 0.4rem" }}>Check-in &amp; boarding passes</h3>
-              <p style={{ color: "var(--muted)", fontSize: "0.88rem", marginTop: 0 }}>
+            <div className={styles.sectionBlock}>
+              <h3 className={styles.sectionTitle}>Check-in &amp; boarding passes</h3>
+              <p className={styles.sectionNote}>
                 {booking.checkInWindow?.state === "NOT_OPEN" &&
                   `Online check-in opens ${formatDate(booking.checkInWindow.opensAt)} at ${formatTime(booking.checkInWindow.opensAt)} — 48 hours before departure — and closes 60 minutes before the flight.`}
                 {booking.checkInWindow?.state === "OPEN" &&
@@ -705,11 +636,11 @@ export default function ManagePage() {
                   "Online check-in has closed for this flight (it closes 60 minutes before departure). Please check in at the airport."}
                 {!booking.checkInWindow && "Each traveller checks in individually and gets their own boarding pass."}
               </p>
-              <ul style={{ margin: "0.4rem 0 0", paddingLeft: "1.1rem" }}>
+              <ul className={styles.checkinList}>
                 {booking.passengers.map((p) => {
                   const pass = booking.boardingPasses?.find((bp) => bp.passenger?.id === p.id);
                   return (
-                    <li key={p.id} style={{ marginBottom: "0.35rem" }}>
+                    <li key={p.id} className={styles.checkinItem}>
                       {p.firstName} {p.lastName} —{" "}
                       {pass ? (
                         <>
@@ -733,7 +664,7 @@ export default function ManagePage() {
               {booking.passengers.length > 1 &&
                 booking.status === "CONFIRMED" &&
                 booking.checkInWindow?.open !== false && (
-                  <button type="button" className="btn btn-primary" onClick={checkIn} disabled={busy} style={{ marginTop: "0.6rem" }}>
+                  <button type="button" onClick={checkIn} disabled={busy} className={`btn btn-primary ${styles.checkinAll}`}>
                     {busy ? "Checking in…" : "Check in everyone"}
                   </button>
                 )}
@@ -745,7 +676,7 @@ export default function ManagePage() {
           ))}
 
           {booking.status === "CONFIRMED" && (
-            <div style={{ marginTop: "1.2rem" }}>
+            <div className={styles.sectionBlock}>
               {!modOpen ? (
                 <button
                   type="button"
@@ -762,9 +693,9 @@ export default function ManagePage() {
                   Change flight or class
                 </button>
               ) : (
-                <div className="panel" style={{ marginTop: 0 }}>
-                  <h3 style={{ marginTop: 0 }}>Change flight or class</h3>
-                  <p style={{ color: "var(--muted)", fontSize: "0.9rem" }}>
+                <div className={`panel ${styles.modPanel}`}>
+                  <h3 className={styles.modTitle}>Change flight or class</h3>
+                  <p className={styles.modNote}>
                     Your travellers stay the same. Seat picks do not transfer — re-pick below or
                     leave seats to check-in. Any fare difference is shown before you confirm; an
                     unpaid payment follows the new total, and a paid booking is never silently
@@ -790,12 +721,12 @@ export default function ManagePage() {
                     Find flights on this route
                   </button>
                   {modFlights !== null && (
-                    <div style={{ marginTop: "0.8rem" }}>
+                    <div className={styles.modFlights}>
                       {modFlights.length === 0 && (
-                        <p style={{ color: "var(--muted)" }}>No flights on this route for that date.</p>
+                        <p className={styles.modNote}>No flights on this route for that date.</p>
                       )}
                       {modFlights.map((mf) => (
-                        <label key={mf.id} style={{ display: "flex", gap: "0.6rem", alignItems: "center", padding: "0.45rem 0" }}>
+                        <label key={mf.id} className={styles.modFlightOption}>
                           <input
                             type="radio"
                             name="mod-flight"
@@ -812,7 +743,7 @@ export default function ManagePage() {
                     </div>
                   )}
                   {modSeatMap && modFlightId && seatedTravellers.length > 0 && (
-                    <div className="form-grid" style={{ marginTop: "0.8rem" }}>
+                    <div className={`form-grid ${styles.modSeats}`}>
                       {seatedTravellers.map((p, i) => (
                         <label className="field" key={p.id}>
                           Seat for {p.firstName} {p.lastName} (optional)
@@ -837,14 +768,14 @@ export default function ManagePage() {
                     </div>
                   )}
                   {modDuplicate && (
-                    <div className="notice notice-amber" role="alert" style={{ marginTop: "0.8rem", display: "flex", gap: "0.7rem", alignItems: "center", flexWrap: "wrap" }}>
-                      <span style={{ fontWeight: 600 }}>{modDuplicate}</span>
+                    <div className={`notice notice-amber ${styles.modDuplicate}`} role="alert">
+                      <span className={styles.strong}>{modDuplicate}</span>
                       <button type="button" className="btn btn-gold btn-sm" disabled={busy} onClick={() => void submitModify(true)}>
                         Move anyway
                       </button>
                     </div>
                   )}
-                  <div style={{ marginTop: "1rem", display: "flex", gap: "0.7rem", flexWrap: "wrap" }}>
+                  <div className={styles.modActions}>
                     <button type="button" className="btn btn-primary" disabled={busy || !modFlightId} onClick={() => void submitModify(false)}>
                       {busy ? "Moving…" : "Confirm change"}
                     </button>
@@ -859,8 +790,8 @@ export default function ManagePage() {
 
           {booking.status !== "CANCELLED" &&
             (confirmingCancel ? (
-              <div className="notice notice-amber" style={{ display: "flex", gap: "0.7rem", alignItems: "center", flexWrap: "wrap" }}>
-                <span style={{ fontWeight: 700 }}>
+              <div className={`notice notice-amber ${styles.cancelNotice}`}>
+                <span className={styles.cancelText}>
                   Cancel this booking? This can&apos;t be undone.
                   {booking.status === "CHECKED_IN" &&
                     ` It will also cancel your check-in and release seat ${booking.checkIn?.seat}.`}
@@ -873,15 +804,16 @@ export default function ManagePage() {
                 </button>
               </div>
             ) : (
-              <button type="button" className="btn btn-danger" style={{ marginTop: "1.2rem" }} onClick={() => setConfirmingCancel(true)}>
+              <button type="button" className={`btn btn-danger ${styles.cancelBtn}`} onClick={() => setConfirmingCancel(true)}>
                 Cancel this booking
               </button>
             ))}
           {booking.status === "CANCELLED" && (
-            <p style={{ color: "var(--muted)", marginTop: "1.2rem" }}>
+            <p className={styles.cancelledNote}>
               This booking is cancelled. The seats were released back for sale.
             </p>
           )}
+          </div>
         </section>
       )}
     </main>

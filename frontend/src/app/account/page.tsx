@@ -24,6 +24,8 @@ import {
   ticketPdfUrl,
 } from "../../lib/api";
 import { FlightProgressPanel } from "../../components/live";
+import { HERO_IMAGE } from "../../lib/images";
+import styles from "./account.module.css";
 
 // Phase 3 — passenger accounts: register / sign in, and "My bookings".
 // The JWT is kept in localStorage (see lib/api.ts); bookings made while
@@ -273,7 +275,7 @@ export default function AccountPage() {
 
   if (loading) {
     return (
-      <main className="container">
+      <main className="container" id="main">
         <div className="skeleton" />
         <div className="skeleton" />
       </main>
@@ -282,15 +284,48 @@ export default function AccountPage() {
 
   if (!user) {
     return (
-      <main className="container">
-        <h1 className="page-title">{mode === "register" ? "Create your account" : "Welcome back"}</h1>
-        <p className="page-sub">
-          {mode === "register"
-            ? "An account links your bookings together, so you can see every trip in one place."
-            : "Sign in to see your bookings and book faster."}
-        </p>
-
-        <form className="panel" style={{ marginTop: 0, maxWidth: 520 }} onSubmit={submit}>
+      <main className="container" id="main">
+        <div className={styles.authLayout}>
+          <div className={styles.authVisual}>
+            {/* eslint-disable-next-line @next/next/no-img-element -- SVG illustration asset */}
+            <img className={styles.authVisualImg} src={HERO_IMAGE.src} alt={HERO_IMAGE.alt} width={1200} height={900} decoding="async" />
+            <div className={styles.authVisualCopy}>
+              <h2 className="display">
+                Your trips, <span>one place.</span>
+              </h2>
+              <p>
+                Bookings, e-tickets, boarding passes, notifications and support — together under one
+                sign-in. Booking itself never needs an account.
+              </p>
+            </div>
+          </div>
+          <form className={styles.authForm} onSubmit={submit}>
+            <h1>{mode === "register" ? "Create your account" : "Welcome back"}</h1>
+            <p className={styles.authNote}>
+              {mode === "register"
+                ? "An account links your bookings together, so you can see every trip in one place."
+                : "Sign in to see your bookings and book faster."}
+            </p>
+            <div className={styles.authTabs} role="tablist" aria-label="Sign in or create account">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === "login"}
+                className={`${styles.authTab}${mode === "login" ? ` ${styles.active}` : ""}`}
+                onClick={() => setMode("login")}
+              >
+                Sign in
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === "register"}
+                className={`${styles.authTab}${mode === "register" ? ` ${styles.active}` : ""}`}
+                onClick={() => setMode("register")}
+              >
+                Create account
+              </button>
+            </div>
           {mode === "register" && (
             <div className="form-grid">
               <label className="field">
@@ -337,7 +372,7 @@ export default function AccountPage() {
             </label>
           </div>
           {mode === "register" && (
-            <p style={{ color: "var(--muted)", fontSize: "0.88rem" }}>
+            <p className={styles.mutedSmall}>
               At least 8 characters. If you have booked with us as a guest using this email, those
               bookings will appear in your account automatically.
             </p>
@@ -346,7 +381,7 @@ export default function AccountPage() {
           <button type="submit" className="btn btn-primary" disabled={busy}>
             {busy ? "Please wait…" : mode === "register" ? "Create account" : "Sign in"}
           </button>
-          <p style={{ marginTop: "1rem", color: "var(--muted)" }}>
+          <p className={styles.authSwitch}>
             {mode === "register" ? (
               <>
                 Already have an account?{" "}
@@ -376,7 +411,12 @@ export default function AccountPage() {
               ))}
             </div>
           )}
-        </form>
+            <p className={styles.guestNote}>
+              Just travelling? <Link href="/#book">Book as a guest</Link> or{" "}
+              <Link href="/manage">manage a booking</Link> with its reference — no account needed.
+            </p>
+          </form>
+        </div>
       </main>
     );
   }
@@ -408,7 +448,7 @@ export default function AccountPage() {
   );
 
   return (
-    <main className="container">
+    <main className="container" id="main">
       <div className="dash-layout">
         <aside className="dash-sidebar" aria-label="My trips navigation">
           <Link className="side-item" href="/">
@@ -456,8 +496,8 @@ export default function AccountPage() {
 
           {section === "details" && (
             <>
-              <form className="panel" style={{ marginTop: 0 }} onSubmit={saveProfile}>
-        <h2 style={{ marginTop: 0 }}>Profile</h2>
+              <form className={`panel ${styles.panelFlush}`} onSubmit={saveProfile}>
+        <h2 className={styles.panelTitle}>Profile</h2>
         <div className="form-grid">
           <label className="field">
             First name
@@ -487,7 +527,7 @@ export default function AccountPage() {
             />
           </label>
         </div>
-        <p style={{ color: "var(--muted)", fontSize: "0.88rem" }}>
+        <p className={styles.mutedSmall}>
           Your email ({user.email}) is your account identity and can&apos;t be changed here.
         </p>
         {error && <div className="error-box">{error}</div>}
@@ -509,7 +549,7 @@ export default function AccountPage() {
                 <>
                   <div className="plan-panel">
                     <div className="plan-panel-inner">
-                      <span className="label" style={{ color: "#bfd6e8" }}>Your next flight</span>
+                      <span className={`label ${styles.labelLight}`}>Your next flight</span>
                       <h2 className="display">
                         {airportCity(airports, nextBooking.flight.origin)} →{" "}
                         {airportCity(airports, nextBooking.flight.destination)}
@@ -533,14 +573,14 @@ export default function AccountPage() {
           {section === "bookings" && (
             <>
               {nextBooking && (
-                <section className="panel" style={{ marginTop: 0 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.6rem", flexWrap: "wrap" }}>
+                <section className={`panel ${styles.panelFlush}`}>
+                  <div className={styles.headRow}>
                     <span className="label">Upcoming trip</span>
                     <span className={`badge ${nextBooking.status === "CHECKED_IN" ? "badge-sky" : "badge-green"}`}>
                       ● {nextBooking.status === "CHECKED_IN" ? "Checked in" : "Confirmed"}
                     </span>
                   </div>
-                  <div className="route-big" style={{ marginTop: "0.9rem" }}>
+                  <div className={`route-big ${styles.routeBigSpaced}`}>
                     <div className="code">
                       {nextBooking.flight.origin}
                       <small>
@@ -553,7 +593,7 @@ export default function AccountPage() {
                         {nextBooking.flight.flightNumber} · {formatDate(nextBooking.flight.departureAt)}
                       </small>
                     </div>
-                    <div className="code" style={{ textAlign: "right" }}>
+                    <div className={`code ${styles.codeRight}`}>
                       {nextBooking.flight.destination}
                       <small>
                         {airportCity(airports, nextBooking.flight.destination)} · {formatTime(nextBooking.flight.arrivalAt)}
@@ -580,7 +620,7 @@ export default function AccountPage() {
                       <div className="mt-value">{nextBooking.tickets?.[0]?.ticketNumber ?? "Issued at payment"}</div>
                     </div>
                   </div>
-                  <div style={{ display: "flex", gap: "0.6rem", flexWrap: "wrap", marginTop: "1rem" }}>
+                  <div className={styles.actionRow}>
                     <Link className="btn btn-primary btn-sm" href={`/manage?ref=${nextBooking.reference}`}>
                       {nextBooking.status === "CHECKED_IN" ? "View boarding pass" : "Check in"}
                     </Link>
@@ -599,16 +639,16 @@ export default function AccountPage() {
       )}
 
       {bookings.map((b) => (
-        <section className="panel" key={b.reference} style={{ marginTop: "1rem" }}>
-          <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: "0.6rem", alignItems: "center" }}>
-            <h2 style={{ margin: 0 }}>
+        <section className={`panel ${styles.panelSpaced}`} key={b.reference}>
+          <div className={styles.tripHeadRow}>
+            <h2 className={styles.tripTitle}>
               {b.flight.origin} → {b.flight.destination}{" "}
-              <span style={{ color: "var(--muted)", fontSize: "0.95rem", fontWeight: 500 }}>
+              <span className={styles.tripTitleSub}>
                 {b.flight.flightNumber} · {formatDate(b.flight.departureAt)}
               </span>
             </h2>
             <span
-              className={`badge ${
+              className={`badge ${styles.chip} ${
                 b.status === "CONFIRMED" || b.status === "CHECKED_IN"
                   ? "badge-green"
                   : b.status === "CANCELLED"
@@ -619,15 +659,15 @@ export default function AccountPage() {
               {b.status}
             </span>
           </div>
-          <p style={{ color: "var(--muted)", margin: "0.5rem 0 0" }}>
-            Reference <strong style={{ color: "inherit" }}>{b.reference}</strong> · {b.seats} seat
+          <p className={styles.tripMeta}>
+            Reference <strong>{b.reference}</strong> · {b.seats} seat
             {b.seats === 1 ? "" : "s"} · {formatMoney(b.totalAmount, b.currency)}
             {b.checkIn ? ` · Seat ${b.checkIn.seat} · Gate ${b.checkIn.gate}` : ""}
           </p>
           {b.tickets && b.tickets.length > 0 && (
-            <div style={{ marginTop: "0.7rem" }}>
-              <strong style={{ fontSize: "0.92rem" }}>Tickets &amp; boarding passes</strong>
-              <ul style={{ margin: "0.35rem 0 0", paddingLeft: "1.1rem" }}>
+            <div className={styles.ticketsBlock}>
+              <strong className={styles.ticketsTitle}>Tickets &amp; boarding passes</strong>
+              <ul className={styles.plainList}>
                 {b.tickets.map((t) => {
                   const pass = b.boardingPasses?.find((bp) => bp.ticketNumber === t.ticketNumber);
                   return (
@@ -655,7 +695,7 @@ export default function AccountPage() {
               </ul>
             </div>
           )}
-          <p style={{ margin: "0.7rem 0 0" }}>
+          <p className={styles.manageLink}>
             <Link className="linklike" href={`/manage?ref=${b.reference}`}>
               {b.status === "CHECKED_IN" ? "View boarding pass →" : "Manage / check in →"}
             </Link>
@@ -667,25 +707,25 @@ export default function AccountPage() {
 
           {section === "inbox" && (
             <>
-              <section className="panel" style={{ marginTop: 0 }}>
-        <h2 style={{ marginTop: 0 }}>
+              <section className={`panel ${styles.panelFlush}`}>
+        <h2 className={styles.panelTitle}>
           Notifications{" "}
           {unreadCount > 0 && <span className="badge badge-amber">{unreadCount} unread</span>}
         </h2>
         {notifications.length === 0 && (
-          <p style={{ color: "var(--muted)", margin: 0 }}>
+          <p className={styles.emptyNote}>
             Nothing yet — booking confirmations, payment receipts, flight updates and support replies
             will appear here.
           </p>
         )}
-        <ul style={{ margin: 0, paddingLeft: "1.1rem" }}>
+        <ul className={styles.plainListFlush}>
           {notifications.map((n) => (
-            <li key={n.id} style={{ marginBottom: "0.55rem", opacity: n.readAt ? 0.75 : 1 }}>
+            <li key={n.id} className={`${styles.notifItem}${n.readAt ? ` ${styles.notifRead}` : ""}`}>
               <strong>{n.subject}</strong>{" "}
-              <span style={{ color: "var(--muted)", fontSize: "0.85rem" }}>
+              <span className={styles.supportMeta}>
                 {formatDate(n.createdAt)} · {formatTime(n.createdAt)}
               </span>
-              <div style={{ whiteSpace: "pre-wrap", fontSize: "0.92rem", marginTop: "0.2rem" }}>{n.body}</div>
+              <div className={styles.notifBody}>{n.body}</div>
               {!n.readAt && (
                 <button type="button" className="linklike" onClick={() => void markRead(n.id)}>
                   Mark as read
@@ -700,27 +740,27 @@ export default function AccountPage() {
 
           {section === "support" && (
             <>
-      <section className="panel" style={{ marginTop: 0 }}>
-        <h2 style={{ marginTop: 0 }}>Support</h2>
+      <section className={`panel ${styles.panelFlush}`}>
+        <h2 className={styles.panelTitle}>Support</h2>
         {supportNotice && (
-          <div className="notice notice-sky" role="status" style={{ marginBottom: "0.8rem" }}>
+          <div className={`notice notice-sky ${styles.noticeSpaced}`} role="status">
             {supportNotice}
           </div>
         )}
         {supportTickets.length === 0 && (
-          <p style={{ color: "var(--muted)" }}>You have no support tickets yet.</p>
+          <p className={styles.muted}>You have no support tickets yet.</p>
         )}
         {supportTickets.length > 0 && (
-          <ul style={{ margin: "0 0 1rem", paddingLeft: "1.1rem" }}>
+          <ul className={styles.supportList}>
             {supportTickets.map((t) => (
-              <li key={t.id} style={{ marginBottom: "0.4rem" }}>
+              <li key={t.id} className={styles.supportItem}>
                 <button type="button" className="linklike" onClick={() => void viewTicket(t.id)}>
                   {t.reference} — {t.subject}
                 </button>{" "}
                 <span className={`badge ${t.status === "OPEN" ? "badge-amber" : t.status === "IN_PROGRESS" ? "badge-sky" : "badge-green"}`}>
                   {t.status}
                 </span>{" "}
-                <span style={{ color: "var(--muted)", fontSize: "0.85rem" }}>
+                <span className={styles.supportMeta}>
                   {t.type}
                   {t.bookingReference ? ` · booking ${t.bookingReference}` : ""} · {t.messageCount ?? 0} message
                   {t.messageCount === 1 ? "" : "s"}
@@ -731,18 +771,18 @@ export default function AccountPage() {
         )}
 
         {staffQueue.length > 0 && (
-          <div style={{ marginBottom: "1rem" }}>
-            <h3 style={{ margin: "0 0 0.5rem" }}>Support queue (staff)</h3>
-            <ul style={{ margin: 0, paddingLeft: "1.1rem" }}>
+          <div className={styles.staffQueue}>
+            <h3 className={styles.staffTitle}>Support queue (staff)</h3>
+            <ul className={styles.plainListFlush}>
               {staffQueue.map((t) => (
-                <li key={t.id} style={{ marginBottom: "0.4rem" }}>
+                <li key={t.id} className={styles.supportItem}>
                   <button type="button" className="linklike" onClick={() => void viewTicket(t.id)}>
                     {t.reference} — {t.subject}
                   </button>{" "}
                   <span className={`badge ${t.status === "OPEN" ? "badge-amber" : t.status === "IN_PROGRESS" ? "badge-sky" : "badge-green"}`}>
                     {t.status}
                   </span>{" "}
-                  <span style={{ color: "var(--muted)", fontSize: "0.85rem" }}>
+                  <span className={styles.supportMeta}>
                     {t.passenger ? `${t.passenger.firstName} ${t.passenger.lastName} (${t.passenger.email})` : ""}
                     {t.bookingReference ? ` · booking ${t.bookingReference}` : ""}
                   </span>
@@ -753,14 +793,14 @@ export default function AccountPage() {
         )}
 
         {openTicket && (
-          <div style={{ borderTop: "1px solid var(--border, #d7e0ec)", paddingTop: "0.9rem", marginBottom: "1rem" }}>
-            <h3 style={{ margin: "0 0 0.4rem" }}>
+          <div className={styles.thread}>
+            <h3 className={styles.threadTitle}>
               {openTicket.reference} — {openTicket.subject}{" "}
               <span className="badge badge-amber">{openTicket.status}</span>
             </h3>
-            <div style={{ display: "grid", gap: "0.6rem", marginBottom: "0.8rem" }}>
+            <div className={styles.messages}>
               {(openTicket.messages ?? []).map((m) => (
-                <div key={m.id} style={{ fontSize: "0.93rem" }}>
+                <div key={m.id} className={styles.message}>
                   <strong>
                     {m.authorId === user.id
                       ? "You"
@@ -768,19 +808,19 @@ export default function AccountPage() {
                         ? `${openTicket.passenger.firstName} ${openTicket.passenger.lastName}`
                         : "Skyline Air support"}
                   </strong>{" "}
-                  <span style={{ color: "var(--muted)", fontSize: "0.82rem" }}>
+                  <span className={styles.messageMeta}>
                     {formatDate(m.createdAt)} · {formatTime(m.createdAt)}
                   </span>
-                  <div style={{ whiteSpace: "pre-wrap" }}>{m.body}</div>
+                  <div className={styles.messageBody}>{m.body}</div>
                 </div>
               ))}
             </div>
-            <form onSubmit={sendReply} style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+            <form onSubmit={sendReply} className={styles.replyForm}>
               <input
                 value={replyDraft}
                 onChange={(e) => setReplyDraft(e.target.value)}
                 placeholder="Write a reply…"
-                style={{ flex: "1 1 260px" }}
+                className={styles.replyInput}
                 required
               />
               <button type="submit" className="btn btn-primary btn-sm">
@@ -794,7 +834,7 @@ export default function AccountPage() {
         )}
 
         <form onSubmit={createTicket}>
-          <h3 style={{ margin: "0 0 0.5rem" }}>Contact support</h3>
+          <h3 className={styles.contactTitle}>Contact support</h3>
           <div className="form-grid">
             <label className="field">
               Type
@@ -834,7 +874,7 @@ export default function AccountPage() {
               maxLength={5000}
             />
           </label>
-          <button type="submit" className="btn btn-primary" style={{ marginTop: "0.6rem" }}>
+          <button type="submit" className={`btn btn-primary ${styles.submitSpaced}`}>
             Open ticket
           </button>
         </form>

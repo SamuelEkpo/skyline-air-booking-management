@@ -17,7 +17,7 @@
   --gold: #f59e0b;
   --gold-soft: #fef3c7;
   --ink: #132638;
-  --muted: #6e8296;
+  --muted: #54687c; /* darkened Phase 6: >=4.5:1 on white and --bg */
   --nav-text: #3e556b;
   --line: #e6ebef;
   --bg: #eef1f4;
@@ -374,7 +374,7 @@ label.field textarea:focus {
 .btn-danger { background: var(--red); color: #fff; }
 .btn-danger:hover:not(:disabled) { transform: translateY(-2px); }
 
-.btn-sm { padding: 0.45rem 0.95rem; font-size: 0.9rem; width: auto; margin-top: 0; min-height: 38px; }
+.btn-sm { padding: 0.45rem 0.95rem; font-size: 0.9rem; width: auto; margin-top: 0; min-height: 40px; }
 
 /* ---------- social sign-in ---------- */
 
@@ -1373,3 +1373,40 @@ table.data tbody tr:hover { background: #f6fbfe; }
 .seat-swatch { display: inline-block; width: 0.8rem; height: 0.8rem; border-radius: 3px; background: var(--sky-100); border: 1px solid var(--sky-600); vertical-align: -0.1rem; margin-right: 0.3rem; }
 .seat-swatch.selected { background: var(--gold); border-color: var(--gold); }
 .seat-swatch.taken { background: var(--line); border-color: var(--line); }
+
+/* ---------- Phase 6: accessibility, mobile, performance ---------- */
+.skip-link {
+  position: absolute; left: 1rem; top: -4rem; z-index: 100;
+  background: var(--navy-900); color: #fff; font-weight: 800;
+  padding: 0.7rem 1.1rem; border-radius: 0 0 12px 12px; text-decoration: none;
+  transition: top 0.15s ease;
+}
+.skip-link:focus-visible { top: 0; }
+:focus-visible { outline: 3px solid rgba(34, 184, 230, 0.75); outline-offset: 2px; }
+label.field input:focus-visible, label.field select:focus-visible, label.field textarea:focus-visible { outline: none; }
+img { max-width: 100%; }
+.table-wrap { -webkit-overflow-scrolling: touch; }
+.stat-grid .stat-card:nth-child(2) { animation-delay: 80ms; }
+.stat-grid .stat-card:nth-child(3) { animation-delay: 160ms; }
+.stat-grid .stat-card:nth-child(4) { animation-delay: 240ms; }
+.stat-grid .stat-card:nth-child(5) { animation-delay: 320ms; }
+.stat-grid .stat-card:nth-child(6) { animation-delay: 400ms; }
+.progress-svg { width: 100%; height: 9px; display: block; margin-top: 0.9rem; }
+@media (max-width: 640px) {
+  .container { padding: 0 1rem 1.6rem; }
+  /* 16px form text stops iOS Safari zooming on focus. */
+  input, select, textarea { font-size: 16px; }
+  .widget-pane { padding: 1rem 1rem 1.2rem; }
+  .widget-tabs { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .widget-tabs button { white-space: nowrap; }
+  .admin-head-copy { padding: 1.2rem; }
+  .admin-head-copy h1 { font-size: 1.7rem; }
+  .stat-grid { grid-template-columns: repeat(2, 1fr); gap: 0.7rem; }
+  .stat-card .stat-value { font-size: 1.4rem; }
+  table.data { font-size: 0.88rem; }
+  .hero-copy { padding: 1.6rem 1.1rem 4.2rem; }
+}
+@media (max-width: 400px) {
+  .stat-grid { grid-template-columns: 1fr; }
+  .ops-strip { grid-template-columns: 1fr; }
+}

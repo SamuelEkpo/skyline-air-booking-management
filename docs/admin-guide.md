@@ -23,16 +23,44 @@ go-live decision (payments, email), the guide says so plainly.
   HR Manager, Finance Manager, Customer Service Representative,
   Pilot, Cabin Crew, Passenger.
 
-## 2. Operations dashboard (`/admin`)
+## 2. Operations console (`/admin`)
 
-- **Network health + headline stats** — totals for flights, bookings,
-  passengers, seats sold and *booked value*. Booked value is the
-  value of bookings, **not** collected revenue; collected revenue
-  lives in Finance (§6) and Analytics (§7).
-- **Flights table** — the operating schedule with status and
-  occupancy. Flight statuses are operational records entered by
-  staff — they are **not** live aircraft tracking.
-- **Latest bookings** — newest reservations across the network.
+The console has a dark sidebar (a scrollable strip on mobile) with a
+bookmarkable sub-route per module. Every route asks for the admin key
+first if the tab does not hold one yet; the key is kept only for the
+browser tab, so moving between sections never re-asks.
+
+| Route | What is there |
+|---|---|
+| `/admin` | Overview — operations strip, KPI cards, network health (load-factor gauge, bookings by day, top routes, bookings-by-status donut), alerts, fleet and crew summaries |
+| `/admin/flights` | Schedule table (occupancy, status) + flight creation, status transitions, crew assignment |
+| `/admin/fleet` | Aircraft registry + maintenance records |
+| `/admin/network` | Airports & routes |
+| `/admin/bookings` | Latest reservations with truthful payment state |
+| `/admin/passengers` | Passengers, their bookings, CRM profiles |
+| `/admin/finance` | Finance summary, revenue by route, payment ledger, refunds, expenses |
+| `/admin/reports` | Analytics charts/tables + PDF/Excel exports |
+| `/admin/staff` | Staff accounts and roles |
+| `/admin/support` | Support queue + notification delivery log |
+| `/admin/audit` | Audit log |
+
+- **KPI cards and charts are computed from the live database** on
+  every load — there are no sample or hard-coded numbers. *Booked
+  value* is the value of bookings, **not** collected revenue;
+  collected revenue lives in Finance (§6) and Analytics (§7). Card
+  payments run in **Flutterwave TEST mode** (or the stub provider
+  where configured), so test payments are never revenue.
+- **Tables** (flights, bookings, staff, passengers, support,
+  notifications, audit, airports, routes, fleet, ledger, refunds,
+  expenses, transactions) have client-side **search, status filter
+  and pagination** over the rows loaded from the API; the counts
+  shown say how many rows are loaded.
+- **Permission gating is unchanged**: a section your credential may
+  not read shows an honest "not available to this credential" notice
+  on its route instead of data, and the API refuses the underlying
+  requests regardless of the UI.
+- Flight statuses are operational records entered by staff — they
+  are **not** live aircraft tracking.
 
 ## 3. Staff & employees
 

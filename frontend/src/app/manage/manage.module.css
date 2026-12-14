@@ -1,0 +1,51 @@
+/* Phase 4 — manage-booking restyle. Presentation only; every handler
+   in page.tsx is unchanged. */
+.lookupPanel { margin-top: 0; }
+.refInput { letter-spacing: 0.06em; }
+.tripCard { margin-top: 1.4rem; padding: 0; overflow: hidden; }
+.tripHead {
+  position: relative; min-height: 150px; display: flex; align-items: flex-end;
+  isolation: isolate;
+}
+.tripHeadImg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: -2; }
+.tripHead::after {
+  content: ""; position: absolute; inset: 0; z-index: -1;
+  background: linear-gradient(0deg, rgba(4, 30, 54, 0.85), rgba(6, 44, 79, 0.15) 65%);
+}
+.tripHeadRow {
+  display: flex; justify-content: space-between; align-items: center;
+  flex-wrap: wrap; gap: 0.6rem; width: 100%; padding: 1.1rem 1.4rem;
+}
+.tripRef { margin: 0; color: #fff; letter-spacing: 0.05em; font-family: var(--font-display); }
+.tripRoute { color: #cfe4f3; font-weight: 700; font-size: 0.9rem; display: block; margin-top: 0.2rem; }
+.tripBody { padding: 1.3rem 1.4rem 1.5rem; }
+.flightMain { margin-top: 0.2rem; }
+.detailList { margin-left: 0; }
+.plainList { margin: 0; padding-left: 1.1rem; }
+.payActions { margin-top: 0.5rem; display: flex; gap: 0.5rem; flex-wrap: wrap; }
+.mutedSmall { color: var(--muted); font-size: 0.85rem; }
+.ticketActions { margin-top: 0.5rem; display: flex; gap: 0.8rem; flex-wrap: wrap; align-items: center; }
+.sectionBlock { margin-top: 1.2rem; }
+.sectionTitle { margin: 0 0 0.4rem; }
+.sectionNote { color: var(--muted); font-size: 0.88rem; margin-top: 0; }
+.checkinList { margin: 0.4rem 0 0; padding-left: 1.1rem; }
+.checkinItem { margin-bottom: 0.35rem; }
+.checkinAll { margin-top: 0.6rem; }
+.modPanel { margin-top: 0; }
+.modTitle { margin-top: 0; }
+.modNote { color: var(--muted); font-size: 0.9rem; }
+.modFlights { margin-top: 0.8rem; }
+.modFlightOption { display: flex; gap: 0.6rem; align-items: center; padding: 0.45rem 0; cursor: pointer; }
+.modSeats { margin-top: 0.8rem; }
+.modDuplicate { margin-top: 0.8rem; display: flex; gap: 0.7rem; align-items: center; flex-wrap: wrap; }
+.strong { font-weight: 600; }
+.modActions { margin-top: 1rem; display: flex; gap: 0.7rem; flex-wrap: wrap; }
+.cancelNotice { display: flex; gap: 0.7rem; align-items: center; flex-wrap: wrap; margin-top: 1.2rem; }
+.cancelText { font-weight: 700; }
+.cancelBtn { margin-top: 1.2rem; }
+.cancelledNote { color: var(--muted); margin-top: 1.2rem; }
+.chip { text-transform: uppercase; letter-spacing: 0.04em; }
+@media (max-width: 640px) {
+  .tripBody { padding: 1.1rem 1rem 1.3rem; }
+  .tripHeadRow { padding: 1rem; }
+}

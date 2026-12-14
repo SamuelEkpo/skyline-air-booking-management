@@ -37,6 +37,7 @@
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
+  text-decoration: none;
   transition: transform 0.2s ease, box-shadow 0.2s ease;
 }
 .arrow:hover { transform: translateX(3px); box-shadow: 0 10px 22px rgba(11, 95, 165, 0.35); }

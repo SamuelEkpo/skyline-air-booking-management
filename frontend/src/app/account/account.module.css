@@ -1,0 +1,87 @@
+/* Phase 4 — account restyle. Presentation only; auth, bookings,
+   inbox and support handlers in page.tsx are unchanged. */
+
+/* Signed-out: split visual + form */
+.authLayout {
+  display: grid; grid-template-columns: 1.05fr 1fr; gap: 0;
+  border-radius: 24px; overflow: hidden; box-shadow: var(--shadow-lift);
+  background: var(--card); margin-top: 1.4rem;
+}
+.authVisual { position: relative; min-height: 480px; isolation: isolate; display: flex; align-items: flex-end; }
+.authVisualImg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: -2; }
+.authVisual::after {
+  content: ""; position: absolute; inset: 0; z-index: -1;
+  background: linear-gradient(0deg, rgba(4, 30, 54, 0.88), rgba(6, 44, 79, 0.1) 60%);
+}
+.authVisualCopy { padding: 2rem; color: #fff; }
+.authVisualCopy h2 { margin: 0 0 0.5rem; font-size: 1.9rem; font-style: italic; }
+.authVisualCopy h2 span { color: var(--cyan); }
+.authVisualCopy p { margin: 0; color: #dceaf5; line-height: 1.6; max-width: 42ch; }
+.authForm { padding: 2rem 2.1rem; }
+.authForm h1 { margin: 0 0 0.3rem; font-size: 1.6rem; color: var(--navy-900); }
+.authTabs {
+  display: flex; gap: 0.4rem; background: var(--grey-soft);
+  border-radius: 999px; padding: 4px; margin: 1.1rem 0 1.3rem;
+}
+.authTab {
+  flex: 1; border: 0; background: transparent; font: inherit; font-weight: 800;
+  color: var(--muted); padding: 0.6rem 1rem; border-radius: 999px; cursor: pointer; min-height: 44px;
+  transition: background 0.18s ease, color 0.18s ease;
+}
+.authTab.active { background: #fff; color: var(--sky-600); box-shadow: var(--shadow); }
+.authNote { color: var(--muted); font-size: 0.88rem; line-height: 1.55; }
+.authSwitch { margin-top: 1rem; color: var(--muted); }
+.guestNote { margin-top: 1.2rem; padding-top: 1rem; border-top: 1px solid var(--line); color: var(--muted); font-size: 0.9rem; }
+
+/* Signed-in */
+.panelFlush { margin-top: 0; }
+.panelSpaced { margin-top: 1rem; }
+.panelTitle { margin-top: 0; }
+.muted { color: var(--muted); }
+.mutedSmall { color: var(--muted); font-size: 0.88rem; }
+.labelLight { color: #bfd6e8; }
+.headRow { display: flex; justify-content: space-between; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
+.routeBigSpaced { margin-top: 0.9rem; }
+.codeRight { text-align: right; }
+.actionRow { display: flex; gap: 0.6rem; flex-wrap: wrap; margin-top: 1rem; }
+.tripHeadRow { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 0.6rem; align-items: center; }
+.tripTitle { margin: 0; }
+.tripTitleSub { color: var(--muted); font-size: 0.95rem; font-weight: 500; }
+.chip { text-transform: uppercase; letter-spacing: 0.04em; }
+.tripMeta { color: var(--muted); margin: 0.5rem 0 0; }
+.tripMeta strong { color: var(--ink); }
+.ticketsBlock { margin-top: 0.7rem; }
+.ticketsTitle { font-size: 0.92rem; }
+.plainList { margin: 0.35rem 0 0; padding-left: 1.1rem; }
+.plainListFlush { margin: 0; padding-left: 1.1rem; }
+.manageLink { margin: 0.7rem 0 0; }
+.noticeSpaced { margin-bottom: 0.8rem; }
+.supportList { margin: 0 0 1rem; padding-left: 1.1rem; }
+.supportItem { margin-bottom: 0.4rem; }
+.supportMeta { color: var(--muted); font-size: 0.85rem; }
+.staffQueue { margin-bottom: 1rem; }
+.staffTitle { margin: 0 0 0.5rem; }
+.thread { border-top: 1px solid var(--line); padding-top: 0.9rem; margin-bottom: 1rem; }
+.threadTitle { margin: 0 0 0.4rem; }
+.messages { display: grid; gap: 0.6rem; margin-bottom: 0.8rem; }
+.message { font-size: 0.93rem; }
+.messageMeta { color: var(--muted); font-size: 0.82rem; }
+.messageBody { white-space: pre-wrap; }
+.replyForm { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+.replyInput { flex: 1 1 260px; }
+.contactTitle { margin: 0 0 0.5rem; }
+.submitSpaced { margin-top: 0.6rem; }
+.notifItem { margin-bottom: 0.55rem; }
+.notifRead { opacity: 0.75; }
+.notifMeta { color: var(--muted); font-size: 0.85rem; }
+.notifBody { white-space: pre-wrap; font-size: 0.92rem; margin-top: 0.2rem; }
+.emptyNote { color: var(--muted); margin: 0; }
+
+@media (max-width: 860px) {
+  .authLayout { grid-template-columns: 1fr; }
+  .authVisual { min-height: 220px; }
+  .authForm { padding: 1.5rem 1.3rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .authTab { transition: none; }
+}

@@ -1,0 +1,33 @@
+.layout { display: grid; grid-template-columns: 250px minmax(0, 1fr); gap: 1.4rem; align-items: start; }
+.rail {
+  position: sticky; top: 92px;
+  background: var(--card); border-radius: 18px; box-shadow: var(--shadow);
+  padding: 1.1rem 1.2rem 0.6rem;
+}
+.railTitle { margin: 0 0 0.4rem; font-size: 1.05rem; color: var(--navy-900); }
+.group { border: 0; border-top: 1px solid var(--line); margin: 0; padding: 0.9rem 0 1rem; }
+.group legend { font-weight: 800; font-size: 0.85rem; color: var(--navy-900); padding: 0; margin-bottom: 0.5rem; float: left; width: 100%; }
+.group legend + * { clear: both; }
+.check { display: flex; align-items: center; gap: 0.5rem; padding: 0.28rem 0; font-size: 0.92rem; cursor: pointer; }
+.check input { width: 1.05rem; height: 1.05rem; accent-color: var(--sky-600); }
+.note { color: var(--muted); font-size: 0.8rem; line-height: 1.45; margin: 0.4rem 0 0; }
+.range { width: 100%; accent-color: var(--sky-600); }
+.sort {
+  width: 100%; font: inherit; padding: 0.55rem 0.7rem;
+  border: 1.5px solid var(--line); border-radius: 10px; background: #fff;
+}
+.results { min-width: 0; padding-bottom: 6rem; }
+.stickyBar {
+  position: sticky; bottom: 1rem; z-index: 20;
+  display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap;
+  background: linear-gradient(120deg, var(--navy-900), var(--navy-700));
+  color: #fff; border-radius: 18px; box-shadow: var(--shadow-lift);
+  padding: 0.95rem 1.2rem; margin-top: 1rem;
+}
+.stickyText { display: flex; flex-direction: column; gap: 0.15rem; }
+.stickyText span { color: #cfe4f3; font-size: 0.88rem; }
+.stickyText span strong { color: #fff; }
+@media (max-width: 860px) {
+  .layout { grid-template-columns: 1fr; }
+  .rail { position: static; }
+}

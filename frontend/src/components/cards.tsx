@@ -1,6 +1,7 @@
 // Destination and offer cards with branded illustration imagery.
 // Fares shown are live values passed in by the caller (search/board
 // data); a card without a live fare says so instead of inventing one.
+import Link from "next/link";
 import { Airport, Flight, airportCity, formatDuration, formatMoney } from "../lib/api";
 import { destinationImage } from "../lib/images";
 import styles from "./cards.module.css";
@@ -9,16 +10,18 @@ export function DestinationCard({
   airport,
   fare,
   onSelect,
+  href,
 }: {
   airport: Airport;
   fare: { price: string; currency: string; fromCity: string } | null;
-  onSelect: () => void;
+  onSelect?: () => void;
+  href?: string;
 }) {
   const img = destinationImage(airport.code, airport.city);
   return (
     <article className={styles.card}>
       {/* eslint-disable-next-line @next/next/no-img-element -- SVG illustration asset */}
-      <img className={styles.thumb} src={img.src} alt={img.alt} loading="lazy" width={800} height={500} />
+      <img className={styles.thumb} src={img.src} alt={img.alt} loading="lazy" width={800} height={500} decoding="async" />
       <div className={styles.body}>
         <span className={styles.eyebrow}>
           {airport.code} · {airport.country}
@@ -34,14 +37,20 @@ export function DestinationCard({
           ) : (
             <span className={styles.from}>Search for live fares</span>
           )}
-          <button
-            type="button"
-            className={styles.arrow}
-            aria-label={`Book a flight to ${airport.city}`}
-            onClick={onSelect}
-          >
-            →
-          </button>
+          {href ? (
+            <Link className={styles.arrow} href={href} aria-label={`Flights to ${airport.city}`}>
+              →
+            </Link>
+          ) : (
+            <button
+              type="button"
+              className={styles.arrow}
+              aria-label={`Book a flight to ${airport.city}`}
+              onClick={onSelect}
+            >
+              →
+            </button>
+          )}
         </div>
       </div>
     </article>
@@ -66,7 +75,7 @@ export function OfferCard({
   return (
     <article className={styles.card}>
       {/* eslint-disable-next-line @next/next/no-img-element -- SVG illustration asset */}
-      <img className={styles.thumb} src={img.src} alt={img.alt} loading="lazy" width={800} height={500} />
+      <img className={styles.thumb} src={img.src} alt={img.alt} loading="lazy" width={800} height={500} decoding="async" />
       <div className={styles.body}>
         <span className={`badge ${badgeCls} ${styles.badgeStart}`}>{category}</span>
         <h3>

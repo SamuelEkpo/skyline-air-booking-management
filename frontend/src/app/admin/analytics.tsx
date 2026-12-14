@@ -26,6 +26,8 @@ import {
   apiDownload,
   formatMoney,
 } from "../../lib/api";
+import styles from "./admin.module.css";
+import { TableControls, useTable } from "./table-controls";
 
 // A minimal SVG bar chart in the dashboard's palette. Values are the
 // report's own series numbers; the axis is scaled to the series max.
@@ -40,11 +42,11 @@ function BarChart({ points, color = "#0e6ba8", format }: {
   const gap = 4;
   const barWidth = Math.max(3, (width - gap * (points.length + 1)) / Math.max(points.length, 1));
   if (points.length === 0) {
-    return <p style={{ color: "var(--muted)", padding: "0 1.2rem" }}>No data in this period.</p>;
+    return <p className={styles.mutedPad}>No data in this period.</p>;
   }
   return (
-    <div style={{ padding: "0.4rem 1.2rem 0.8rem", overflowX: "auto" }}>
-      <svg viewBox={`0 0 ${width} ${height + 18}`} style={{ width: "100%", minWidth: 420 }} role="img">
+    <div className={styles.chartScroll}>
+      <svg className={styles.chartSvg} viewBox={`0 0 ${width} ${height + 18}`} role="img" aria-label={`Bar chart of ${points.length} periods, highest value ${format ? format(max) : max}`}>
         {points.map((p, i) => {
           const h = Math.max(2, (p.value / max) * height);
           const x = gap + i * (barWidth + gap);
@@ -79,6 +81,7 @@ const REPORT_LABELS: Record<ReportName, string> = {
 
 export default function AnalyticsSection() {
   const [visible, setVisible] = useState(false);
+  const [checked, setChecked] = useState(false);
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
   const [range, setRange] = useState("");
@@ -101,8 +104,10 @@ export default function AnalyticsSection() {
     } catch {
       // No reports:read on this credential — the section stays hidden.
       setVisible(false);
+      setChecked(true);
       return;
     }
+    setChecked(true);
     try { setBookings(await api<BookingsReportData>(`/api/admin/reports/bookings?${qs.slice(1)}`)); } catch { setBookings(null); }
     try { setFlights(await api<FlightsReportData>(`/api/admin/reports/flights?${qs.slice(1)}`)); } catch { setFlights(null); }
     try { setRoutes(await api<RoutesReportData>(`/api/admin/reports/routes?${qs.slice(1)}`)); } catch { setRoutes(null); }
@@ -161,33 +166,43 @@ export default function AnalyticsSection() {
     return bookings.series.map((row) => ({ label: row.date, value: row.bookings }));
   }, [bookings]);
 
-  if (!visible) return null;
+  const transactionsTable = useTable(transactions?.rows ?? [], (t) => `${t.date} ${t.type} ${t.status} ${t.description}`, (t) => t.status, 15);
+
+  if (!visible) {
+    return checked ? (
+      <div className={styles.empty}>
+        <b>Analytics &amp; reports not available to this credential.</b> The reports:read permission
+        is required; the API enforces it on every request.
+      </div>
+    ) : null;
+  }
 
   const pctText = (r: number | null) => (r === null ? "—" : `${(r * 100).toFixed(1)}%`);
 
   return (
     <>
-      <section className="table-wrap" style={{ paddingBottom: "1.1rem" }}>
+      <section className={`table-wrap ${styles.padB}`}>
         <h3>Analytics &amp; reports (Module M)</h3>
-        <p style={{ color: "var(--muted)", padding: "0 1.2rem" }}>
+        <p className={styles.mutedPad}>
           Computed from live records for the selected period — revenue counts only payments that
           actually reached PAID; booked value is labelled separately and is not revenue.
         </p>
         {notice && <p className="notice">{notice}</p>}
         {error && <p className="error">{error}</p>}
-        <form onSubmit={applyRange} style={{ display: "flex", gap: "0.6rem", alignItems: "end", padding: "0.2rem 1.2rem 0.4rem", flexWrap: "wrap" }}>
-          <label>
-            <span className="stat-label">From</span>
+        <form className={styles.rangeForm} onSubmit={applyRange}>
+          <label className="field">
+            From
             <input type="date" value={from} onChange={(e) => setFrom(e.target.value)} />
           </label>
-          <label>
-            <span className="stat-label">To</span>
+          <label className="field">
+            To
             <input type="date" value={to} onChange={(e) => setTo(e.target.value)} />
           </label>
-          <button type="submit" disabled={busy}>Apply period</button>
+          <button type="submit" className="btn btn-primary btn-sm" disabled={busy}>Apply period</button>
           {(from || to) && (
             <button
               type="button"
+              className="btn btn-ghost btn-sm"
               disabled={busy}
               onClick={() => { setFrom(""); setTo(""); setRange(""); void load(""); }}
             >
@@ -198,7 +213,7 @@ export default function AnalyticsSection() {
 
         {revenue && revenueCurrency && (
           <>
-            <div className="stat-grid" style={{ padding: "0.6rem 1.2rem 0" }}>
+            <div className={`stat-grid ${styles.padGrid}`}>
               <div className="stat-card">
                 <div className="stat-label">Collected ({revenueCurrency})</div>
                 <div className="stat-value">{formatMoney(revenue.totals[revenueCurrency].collected, revenueCurrency)}</div>
@@ -227,11 +242,11 @@ export default function AnalyticsSection() {
                 </div>
               )}
             </div>
-            <h4 style={{ padding: "0.8rem 1.2rem 0" }}>Collected revenue over time ({revenueCurrency})</h4>
+            <h4 className={styles.padTopLg}>Collected revenue over time ({revenueCurrency})</h4>
             <BarChart points={revenuePoints} format={(v) => formatMoney(v, revenueCurrency)} />
           </>
         )}
-        <h4 style={{ padding: "0.4rem 1.2rem 0" }}>Bookings over time</h4>
+        <h4 className={styles.padTop}>Bookings over time</h4>
         <BarChart points={bookingPoints} color="#b98a1c" />
       </section>
 
@@ -240,7 +255,7 @@ export default function AnalyticsSection() {
           <h3>Top routes</h3>
           <table className="data">
             <thead>
-              <tr><th>Route</th><th>Flights</th><th>Bookings</th><th>Occupancy</th><th>Collected</th></tr>
+              <tr><th scope="col">Route</th><th scope="col">Flights</th><th scope="col">Bookings</th><th scope="col">Occupancy</th><th scope="col">Collected</th></tr>
             </thead>
             <tbody>
               {routes.rows.slice(0, 10).map((r) => (
@@ -260,14 +275,14 @@ export default function AnalyticsSection() {
       {aircraft && (
         <section className="table-wrap">
           <h3>Aircraft utilization</h3>
-          <p style={{ color: "var(--muted)", padding: "0 1.2rem" }}>
+          <p className={styles.mutedPad}>
             Fleet of {aircraft.fleet.totalAircraft} aircraft · {aircraft.fleet.assignedFlights} assigned flights
             and {aircraft.fleet.unassignedFlights} unassigned in the period. Operational records only — not a
             certified maintenance system.
           </p>
           <table className="data">
             <thead>
-              <tr><th>Aircraft</th><th>Status</th><th>Flights</th><th>Flight hours</th><th>Occupancy</th><th>Maintenance open / overdue</th></tr>
+              <tr><th scope="col">Aircraft</th><th scope="col">Status</th><th scope="col">Flights</th><th scope="col">Flight hours</th><th scope="col">Occupancy</th><th scope="col">Maintenance open / overdue</th></tr>
             </thead>
             <tbody>
               {aircraft.rows.slice(0, 10).map((a) => (
@@ -288,18 +303,19 @@ export default function AnalyticsSection() {
       {transactions && (
         <section className="table-wrap">
           <h3>Latest transactions</h3>
+          {transactions.rows.length > 0 && <TableControls id="transactions" label="transactions" table={transactionsTable} />}
           {Object.entries(transactions.totals).map(([currency, t]) => (
-            <p key={currency} style={{ color: "var(--muted)", padding: "0 1.2rem" }}>
+            <p className={styles.mutedPad} key={currency}>
               {currency}: inflow {formatMoney(t.inflow, currency)} · outflow {formatMoney(t.outflow, currency)} ·
               net {formatMoney(t.net, currency)} (settled money only — PENDING payments and unprocessed refunds excluded)
             </p>
           ))}
           <table className="data">
             <thead>
-              <tr><th>Date</th><th>Type</th><th>Status</th><th>Amount</th><th>Description</th></tr>
+              <tr><th scope="col">Date</th><th scope="col">Type</th><th scope="col">Status</th><th scope="col">Amount</th><th scope="col">Description</th></tr>
             </thead>
             <tbody>
-              {transactions.rows.map((t) => (
+              {transactionsTable.paged.map((t) => (
                 <tr key={t.id}>
                   <td>{t.date.slice(0, 10)}</td>
                   <td>{t.type}</td>
@@ -311,7 +327,7 @@ export default function AnalyticsSection() {
             </tbody>
           </table>
           {refunds && (
-            <p style={{ color: "var(--muted)", padding: "0.4rem 1.2rem 0" }}>
+            <p className={styles.mutedPad}>
               Refund rate: {Object.entries(refunds.totals.refundRate).map(([c, r]) => `${c} ${pctText(r)}`).join(", ") || "—"}
               {" "}({refunds.totals.refunds} refunds on record, {refunds.totals.createdInPeriod} created in the period)
             </p>
@@ -319,18 +335,18 @@ export default function AnalyticsSection() {
         </section>
       )}
 
-      <section className="table-wrap" style={{ paddingBottom: "1.1rem" }}>
+      <section className={`table-wrap ${styles.padB}`}>
         <h3>Export reports</h3>
-        <p style={{ color: "var(--muted)", padding: "0 1.2rem" }}>
+        <p className={styles.mutedPad}>
           Downloads are generated from the same computed reports as this page (same period and filters),
           and require the reports:export permission.
         </p>
-        <div style={{ display: "flex", flexDirection: "column", gap: "0.45rem", padding: "0.2rem 1.2rem 0" }}>
+        <div className={styles.exportList}>
           {REPORT_NAMES.map((name) => (
-            <div key={name} style={{ display: "flex", gap: "0.5rem", alignItems: "center" }}>
-              <span style={{ minWidth: 170 }}>{REPORT_LABELS[name]}</span>
-              <button type="button" disabled={busy} onClick={() => void download(name, "pdf")}>PDF</button>
-              <button type="button" disabled={busy} onClick={() => void download(name, "xlsx")}>Excel</button>
+            <div className={styles.flexCentre} key={name}>
+              <span className={styles.minw170}>{REPORT_LABELS[name]}</span>
+              <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void download(name, "pdf")} aria-label={`Download ${REPORT_LABELS[name]} report as PDF`}>PDF</button>
+              <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void download(name, "xlsx")} aria-label={`Download ${REPORT_LABELS[name]} report as Excel`}>Excel</button>
             </div>
           ))}
         </div>

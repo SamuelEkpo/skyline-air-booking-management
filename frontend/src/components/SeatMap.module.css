@@ -1,0 +1,40 @@
+.wrap { margin-top: 1rem; }
+.head { display: flex; flex-direction: column; gap: 0.15rem; margin-bottom: 0.8rem; }
+.head span { color: var(--muted); font-size: 0.88rem; }
+.fuselage {
+  max-width: 430px; margin: 0 auto; padding: 0.4rem 1.1rem 1.2rem;
+  background: linear-gradient(180deg, var(--sky-100), #fff 22%);
+  border: 2px solid var(--line); border-radius: 130px 130px 26px 26px;
+}
+.nose { text-align: center; padding: 1.5rem 0 0.9rem; color: var(--navy-700); font-weight: 800; letter-spacing: 0.06em; }
+.row { display: flex; align-items: center; justify-content: center; gap: 0.35rem; margin-bottom: 0.35rem; }
+.rowNum { width: 1.6rem; text-align: right; margin-right: 0.35rem; color: var(--muted); font-size: 0.78rem; font-weight: 700; }
+.letters { margin-bottom: 0.5rem; }
+.letterWrap, .seatWrap { display: inline-flex; align-items: center; gap: 0.35rem; }
+.letter { width: 2.35rem; text-align: center; color: var(--muted); font-size: 0.75rem; font-weight: 800; }
+.aisle { width: 1.15rem; }
+.seat {
+  width: 2.35rem; height: 2.35rem; border-radius: 9px 9px 4px 4px;
+  border: 1.5px solid var(--sky-500); background: #fff; color: var(--sky-600);
+  font: inherit; font-weight: 800; font-size: 0.82rem; cursor: pointer;
+  transition: transform 0.15s ease, background 0.15s ease;
+}
+.seat:hover:not(:disabled) { transform: translateY(-2px); background: var(--sky-100); }
+.seat:focus-visible { outline: 3px solid rgba(34, 184, 230, 0.55); outline-offset: 2px; }
+.seat.selected { background: linear-gradient(135deg, var(--navy-700), var(--sky-500)); color: #fff; border-color: var(--navy-700); }
+.seat.taken { background: var(--grey-soft); border-color: var(--line); color: #b3c2d1; cursor: not-allowed; }
+.legend { display: flex; flex-wrap: wrap; gap: 0.5rem 1.2rem; justify-content: center; margin-top: 0.9rem; color: var(--muted); font-size: 0.85rem; font-weight: 600; }
+.swatch { display: inline-block; width: 0.95rem; height: 0.95rem; border-radius: 4px; border: 1.5px solid var(--sky-500); background: #fff; vertical-align: -0.12rem; margin-right: 0.3rem; }
+.swatch.selected { background: var(--sky-500); }
+.swatch.taken { background: var(--grey-soft); border-color: var(--line); }
+.picked { color: var(--navy-700); font-weight: 800; }
+@media (max-width: 480px) {
+  .seat, .letter { width: 2rem; }
+  .seat { height: 2rem; }
+  .aisle { width: 0.7rem; }
+  .fuselage { padding-left: 0.6rem; padding-right: 0.6rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .seat { transition: none; }
+  .seat:hover:not(:disabled) { transform: none; }
+}

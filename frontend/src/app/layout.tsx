@@ -1,7 +1,9 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import Header from "../components/Header";
 import Footer from "../components/Footer";
 import "./globals.css";
+
+export const viewport: Viewport = { themeColor: "#062c4f" };
 
 export const metadata: Metadata = {
   metadataBase: new URL(process.env.NEXT_PUBLIC_SITE_URL ?? "https://skyline-air-frontend.onrender.com"),
@@ -36,6 +38,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         />
       </head>
       <body>
+        <a className="skip-link" href="#main">Skip to content</a>
         <Header />
         {children}
         <Footer />

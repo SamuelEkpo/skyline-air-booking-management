@@ -1,0 +1,201 @@
+/* Admin console shell (Phase 5 rework, 2026-12-14).
+   Dark navy sidebar + light content, per Samuel's fleet-dashboard
+   reference (visual style only — every number on these pages comes
+   from the live admin API). Also holds the utility classes that
+   replace the old inline styles in the admin files. */
+
+.shell {
+  display: grid;
+  grid-template-columns: 248px minmax(0, 1fr);
+  gap: 1.4rem;
+  align-items: start;
+  max-width: var(--shell);
+  margin: 0 auto;
+  padding: 1.4rem 1.25rem 2rem;
+}
+
+.sidebar {
+  position: sticky;
+  top: 84px;
+  background: linear-gradient(180deg, var(--navy-900), #04203a);
+  border-radius: var(--radius-lg);
+  padding: 1.2rem 0.9rem 1rem;
+  color: #dceaf5;
+  box-shadow: var(--shadow-lift);
+}
+.sideBrand {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.2rem 0.6rem 1rem;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+  margin-bottom: 0.8rem;
+}
+.sideBrand img { width: 34px; height: 34px; }
+.sideBrand b { display: block; color: #fff; font-family: var(--font-display); font-size: 0.98rem; line-height: 1.15; }
+.sideBrand span { font-size: 0.74rem; color: #a9c6dc; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; }
+.sideGroup {
+  font-size: 0.68rem;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: #7fa6c4;
+  padding: 0.7rem 0.6rem 0.3rem;
+}
+.sideNav { display: flex; flex-direction: column; gap: 0.15rem; }
+.sideLink {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.55rem 0.6rem;
+  border-radius: 10px;
+  color: #c9deee;
+  text-decoration: none;
+  font-weight: 600;
+  font-size: 0.92rem;
+  min-height: 40px;
+}
+.sideLink:hover { background: rgba(255, 255, 255, 0.09); color: #fff; }
+.sideLink:focus-visible { outline: 3px solid var(--cyan); outline-offset: 2px; }
+.sideLinkActive { background: linear-gradient(120deg, var(--sky-600), var(--sky-500)); color: #fff; }
+.sideLinkActive:hover { background: linear-gradient(120deg, var(--sky-600), var(--sky-500)); color: #fff; }
+.sideDot { width: 7px; height: 7px; border-radius: 50%; background: var(--cyan); flex: none; }
+.sideFoot {
+  margin-top: 1rem;
+  padding: 0.8rem 0.6rem 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.14);
+  font-size: 0.78rem;
+  color: #a9c6dc;
+  line-height: 1.5;
+}
+
+.content { min-width: 0; }
+.content > :first-child { margin-top: 0; }
+
+/* Mobile: sidebar collapses to a horizontal scroll strip. */
+@media (max-width: 900px) {
+  .shell { grid-template-columns: 1fr; gap: 1rem; padding-top: 1rem; }
+  .sidebar { position: static; padding: 0.9rem; }
+  .sideBrand { padding-bottom: 0.7rem; margin-bottom: 0.5rem; }
+  .sideGroup { display: none; }
+  .sideNav {
+    flex-direction: row;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding-bottom: 0.3rem;
+    -webkit-overflow-scrolling: touch;
+  }
+  .sideLink { white-space: nowrap; }
+  .sideFoot { display: none; }
+}
+
+/* ---- table controls (search / status filter / pagination) ---- */
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  align-items: end;
+  padding: 0.4rem 1.2rem 0.8rem;
+}
+.controlField { display: block; font-size: 0.78rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.controlField input,
+.controlField select {
+  display: block;
+  margin-top: 0.3rem;
+  padding: 0.55rem 0.7rem;
+  font-size: 0.95rem;
+  font-weight: 600;
+  font-family: inherit;
+  color: var(--ink);
+  border: 1.5px solid var(--line);
+  border-radius: 10px;
+  background: #fbfdfe;
+  min-height: 42px;
+}
+.controlField input { min-width: min(260px, 70vw); }
+.pager { margin-left: auto; display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+.pagerInfo { font-size: 0.85rem; color: var(--muted); font-weight: 600; }
+.pager button { min-height: 42px; }
+
+/* ---- empty / gated states ---- */
+.empty {
+  background: var(--card);
+  border: 1px dashed var(--line);
+  border-radius: var(--radius);
+  padding: 1.4rem 1.2rem;
+  color: var(--muted);
+  margin-bottom: 1.4rem;
+  line-height: 1.55;
+}
+.empty b { color: var(--navy-700); }
+
+/* ---- bookings-by-status donut (real counts only) ---- */
+.donutRow { display: flex; gap: 1.2rem; align-items: center; flex-wrap: wrap; }
+.donutLegend { display: flex; flex-direction: column; gap: 0.4rem; }
+
+/* ---- utilities replacing former inline styles ---- */
+.padB { padding-bottom: 1.1rem; }
+.padX { padding-left: 1.2rem; padding-right: 1.2rem; }
+.padXb { padding: 0 1.2rem 1rem; }
+.padXnote { padding: 0 1.2rem 0.8rem; }
+.padTop { padding: 0.4rem 1.2rem 0; }
+.padTopLg { padding: 0.8rem 1.2rem 0; }
+.padGrid { padding: 0.6rem 1.2rem 0; }
+.muted { color: var(--muted); }
+.mutedSm { color: var(--muted); font-size: 0.8rem; }
+.mutedNote { color: var(--muted); font-size: 0.88rem; }
+.mutedPad { color: var(--muted); padding: 0 1.2rem; }
+.notePad { padding: 0 1.2rem 0.8rem; color: var(--muted); font-size: 0.88rem; }
+.introPad { padding: 0 1.2rem; color: var(--muted); font-size: 0.9rem; }
+.mt1 { margin-top: 1rem; }
+.mb1 { margin-bottom: 1rem; }
+.mt0 { margin-top: 0; }
+.my04 { margin: 0.4rem 0; }
+.mutedMy { color: var(--muted); margin: 0.3rem 0; }
+.boldMb { font-weight: 700; margin-bottom: 0.5rem; }
+.flexEnd { display: flex; align-items: end; }
+.alignEnd { align-self: end; }
+.flexWrap { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+.flexWrapMt { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-top: 0.5rem; }
+.flexWrapMb { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin-bottom: 0.8rem; }
+.flexCentre { display: flex; align-items: center; gap: 0.5rem; }
+.inlineFlex { display: inline-flex; gap: 0.4rem; }
+.rowBetween { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 0.5rem; }
+.rowBetweenCentre { display: flex; justify-content: space-between; align-items: center; padding: 0.35rem 0; gap: 0.6rem; flex-wrap: wrap; }
+.rowBetweenTight { display: flex; justify-content: space-between; align-items: center; padding: 0.25rem 0; }
+.formGrid150 { padding: 0 1.2rem 1rem; display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.6rem; }
+.formGrid140 { padding: 0 1.2rem 1rem; display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 0.6rem; }
+.formGrid180 { display: grid; gap: 0.6rem; padding: 0 1.2rem 1rem; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
+.formGridPlain { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 0.6rem; margin-top: 0.6rem; }
+.gridGap { display: grid; gap: 0.6rem; }
+.gridGapLg { display: grid; gap: 0.8rem; }
+.preWrap { white-space: pre-wrap; }
+.w100 { width: 100%; }
+.maxw360 { max-width: 360px; }
+.maxw520 { max-width: 520px; margin-top: 0; }
+.minw170 { min-width: 170px; }
+.exportList { display: flex; flex-direction: column; gap: 0.45rem; padding: 0.2rem 1.2rem 0; }
+.rangeForm { display: flex; gap: 0.6rem; align-items: end; padding: 0.2rem 1.2rem 0.4rem; flex-wrap: wrap; }
+.chartScroll { padding: 0.4rem 1.2rem 0.8rem; overflow-x: auto; }
+.chartSvg { width: 100%; min-width: 420px; }
+.headActions { display: flex; gap: 0.5rem; margin-top: 1.1rem; flex-wrap: wrap; }
+.noticeGap { margin-top: 1rem; margin-bottom: 1.2rem; }
+.cloudTop { top: 16%; }
+.cloudLow { top: 58%; height: 44px; }
+.dispatchRow { padding: 0 1.2rem 0.8rem; display: flex; gap: 0.6rem; align-items: center; flex-wrap: wrap; }
+.smallText { font-size: 0.9rem; }
+.flex1w300 { flex: 1 1 300px; }
+.flex1w260 { flex: 1 1 260px; margin: 0; }
+.listIndent { margin: 0.3rem 0; padding-left: 1.1rem; }
+.mutedListIndent { color: var(--muted); margin: 0.3rem 0; padding-left: 1.1rem; }
+.cardPad { margin: 0 1.2rem 1rem; }
+.cardPadLg { margin: 0 1.2rem 1.2rem; }
+.cellPad { padding: 0.6rem 0.2rem; }
+
+.meter { width: 100%; min-width: 90px; height: 8px; display: block; }
+.meterTrack { fill: #edf1f4; }
+.meterFill { fill: var(--sky-600); }
+.meterFillHot { fill: var(--gold); }
+.dayBar { width: 70%; max-width: 44px; height: 72px; display: block; }
+.dayBarFill { fill: var(--sky-600); }
+.dayBarPeak { fill: var(--gold); }

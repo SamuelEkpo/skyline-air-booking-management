@@ -44,7 +44,8 @@ with an audit log of administrative activity.
 
 ```
 backend/    Express API, Prisma schema/migrations/seed, Vitest suite
-frontend/   Next.js app (public site, /account, /admin, /manage)
+frontend/   Next.js app (public site, /search, /booking, /destinations,
+            /help, /about, /account, /manage, /admin + module sub-routes)
 database/   Database design notes
 docs/       Specification, API spec, deployment + admin guides, this file
 ```
@@ -275,6 +276,33 @@ whose credential didn't change.
 - **Before real customers:** paid Render tier (no sleep), paid/awake
   Neon compute, Flutterwave live activation, verified email domain,
   and §7 rotation completed.
+
+### Suggested buyer demo script (≈10 minutes, honest throughout)
+
+1. **Homepage (`/`)** — photo hero, booking widget, live departures
+   board and network stats from the API. Say plainly: showcase
+   imagery is generated artwork, not operational photography.
+2. **Search (`/search`)** — pick a seeded route (e.g. LOS → ABV);
+   filters, fare-class cards and totals are real API data.
+3. **Booking (`/booking/…`)** — passengers → visual seat map →
+   baggage/extras → payment. **Payments are Flutterwave TEST mode**:
+   use Flutterwave's published test card, say so out loud, and show
+   the confirmation with e-ticket/boarding-pass visual. No real money
+   moves in the demo.
+4. **Manage (`/manage`)** — retrieve the booking by reference + name;
+   check-in window and boarding pass behave per the real rules.
+5. **Account (`/account`)** — passenger sign-in, trips, inbox,
+   support ticket.
+6. **Admin console (`/admin`, staff sign-in in the footer)** — unlock
+   with the admin key, then walk the sidebar: Overview KPIs and
+   charts (all computed live; booked value ≠ collected revenue),
+   Flights (create/status/crew), Fleet, Airports & routes, Bookings,
+   Passengers/CRM, Finance (ledger shows TEST/stub payments as not
+   collected), Reports (download a real PDF export), Staff, Support,
+   Audit log. Tables search/filter/page over the loaded rows.
+7. **Close on the honest limits** (§8): free-tier cold starts,
+   TEST payments, email domain verification, and the go-live list
+   above. Nothing in the demo needs a claim the system cannot back.
 
 ## 10. Further documentation
 

@@ -23,19 +23,30 @@ test.describe("passenger journey", () => {
     await page.locator('input[type="date"]').first().fill(tomorrow());
     await page.getByRole("button", { name: "Search flights" }).click();
 
-    // --- Select flight + book ------------------------------------------------
-    const selectBtn = page.getByRole("button", { name: "Select flight" }).first();
-    await expect(selectBtn).toBeVisible();
-    await selectBtn.click();
+    // --- Select flight + cabin on /search, then stepped checkout --------------
+    await expect(page).toHaveURL(/\/search\?/);
+    const classBtn = page.locator("button", { hasText: "per adult" }).first();
+    await expect(classBtn).toBeVisible();
+    await classBtn.click();
+    await page.getByRole("button", { name: /Continue to passengers/ }).click();
+    await expect(page).toHaveURL(/\/booking\/passengers/);
 
     await page.locator("label", { hasText: "Contact email" }).locator("input").fill("e2e.passenger@example.com");
     await page.locator("label", { hasText: "Passenger 1 — first name" }).locator("input").fill("E2E");
     await page.locator("label", { hasText: "Passenger 1 — last name" }).locator("input").fill("Traveller");
+    await page.getByRole("button", { name: /Continue to seats/ }).click();
+    await expect(page).toHaveURL(/\/booking\/seats/);
+    await page.getByRole("button", { name: /Skip — assign at check-in|Continue to baggage/ }).click();
+    await expect(page).toHaveURL(/\/booking\/extras/);
+    await page.getByRole("button", { name: /Continue to payment/ }).click();
+    await expect(page).toHaveURL(/\/booking\/payment/);
     await page.getByRole("button", { name: /Confirm booking/ }).click();
+    await page.getByRole("button", { name: /Continue to confirmation/ }).click();
+    await expect(page).toHaveURL(/\/booking\/confirmation/);
 
-    const refLocator = page.locator(".booking-ref");
+    const refLocator = page.getByText(/SKY-[A-Z0-9]{6}/).first();
     await expect(refLocator).toBeVisible();
-    const reference = (await refLocator.textContent())?.trim() ?? "";
+    const reference = ((await refLocator.textContent()) ?? "").match(/SKY-[A-Z0-9]+/)?.[0] ?? "";
     expect(reference).toMatch(/^SKY-[A-Z0-9]+$/);
 
     // --- Manage: ticket starts invalid ---------------------------------------
@@ -57,8 +68,8 @@ test.describe("passenger journey", () => {
 
     // --- Check-in: boarding pass with a real QR --------------------------------
     await page.getByRole("button", { name: "Check in E2E" }).click();
-    await expect(page.locator(".boarding-pass")).toBeVisible();
-    await expect(page.locator(".boarding-pass img")).toBeVisible();
+    await expect(page.getByText("BOARDING PASS")).toBeVisible();
+    await expect(page.getByAltText(/Boarding pass QR code/)).toBeVisible();
 
     // --- Boarding validation (staff API; there is no staff UI for this) --------
     const api = await pwRequest.newContext({ baseURL: API });
@@ -108,7 +119,12 @@ test.describe("admin journey", () => {
     await page.locator("label", { hasText: "Admin key" }).locator("input").fill(ADMIN_KEY);
     await page.getByRole("button", { name: "Unlock dashboard" }).click();
 
-    // Analytics section renders from the live report endpoints.
+    // Overview renders from the live stats endpoint.
+    await expect(page.getByRole("heading", { name: /Operations overview/ })).toBeVisible();
+
+    // Analytics is its own admin sub-route (Phase 5 shell); the admin
+    // key stays in sessionStorage for the tab, so no re-unlock.
+    await page.goto("/admin/reports");
     await expect(page.getByRole("heading", { name: /Analytics & reports/ })).toBeVisible();
 
     // PDF export downloads a real file.
@@ -118,7 +134,8 @@ test.describe("admin journey", () => {
     const download = await downloadPromise;
     expect(download.suggestedFilename()).toBe("skyline-revenue-report.pdf");
 
-    // The support queue lists the passenger's ticket.
+    // The support queue (its own sub-route) lists the passenger's ticket.
+    await page.goto("/admin/support");
     await expect(page.getByRole("heading", { name: /Support queue/ })).toBeVisible();
     await expect(page.getByText(subject)).toBeVisible();
   });

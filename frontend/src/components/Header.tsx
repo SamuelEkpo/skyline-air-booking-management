@@ -13,9 +13,10 @@ export default function Header() {
         </Link>
         <nav className={styles.nav} aria-label="Main">
           <Link href="/#book">Book a flight</Link>
-          <Link href="/#destinations">Destinations</Link>
+          <Link href="/destinations">Destinations</Link>
           <Link href="/#offers">Offers</Link>
           <Link href="/manage">Manage booking</Link>
+          <Link href="/help">Help</Link>
           <Link href="/account">My trips</Link>
           <Link className={styles.login} href="/account">
             Sign in

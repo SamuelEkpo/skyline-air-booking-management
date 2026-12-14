@@ -273,9 +273,19 @@ export function FlightProgressPanel({
 
       {progress ? (
         <>
-          <div className="progress-track">
-            <div style={{ width: `${Math.round(progress.fraction * 100)}%` }} />
-          </div>
+          <svg
+            className="progress-svg"
+            viewBox="0 0 100 9"
+            preserveAspectRatio="none"
+            role="progressbar"
+            aria-label="Flight progress"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(progress.fraction * 100)}
+          >
+            <rect width="100" height="9" rx="4.5" fill="#e6eef4" />
+            <rect width={Math.round(progress.fraction * 100)} height="9" rx="4.5" fill="#0b5fa5" />
+          </svg>
           <div className="track-readouts">
             <div className="meta-tile">
               <div className="mt-label">Progress</div>

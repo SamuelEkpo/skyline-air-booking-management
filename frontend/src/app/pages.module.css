@@ -1,0 +1,77 @@
+/* Shared styles for Phase 4 public pages (destinations, help, about). */
+.hero {
+  position: relative; border-radius: 28px; overflow: hidden;
+  margin-top: 1.4rem; min-height: 340px;
+  display: flex; align-items: flex-end; box-shadow: var(--shadow-lift); isolation: isolate;
+}
+.heroImg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: -2; }
+.hero::after {
+  content: ""; position: absolute; inset: 0; z-index: -1;
+  background: linear-gradient(78deg, rgba(4, 30, 54, 0.88), rgba(6, 44, 79, 0.35) 60%, transparent),
+    linear-gradient(0deg, rgba(4, 30, 54, 0.7), transparent 50%);
+}
+.heroCopy { padding: 2.4rem 2.4rem 2rem; color: #fff; max-width: 680px; }
+.heroCopy h1 { margin: 0.4rem 0 0.6rem; font-size: clamp(2rem, 4.6vw, 3.2rem); color: #fff; font-style: italic; }
+.heroCopy h1 span { color: var(--cyan); }
+.heroCopy p { margin: 0; color: #dceaf5; line-height: 1.65; }
+.eyebrow {
+  display: inline-block; background: rgba(34, 184, 230, 0.18); color: #aee6fa;
+  border: 1px solid rgba(34, 184, 230, 0.55); border-radius: 999px;
+  font-size: 0.78rem; font-weight: 800; letter-spacing: 0.04em; padding: 0.38rem 0.85rem;
+}
+.grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1rem; margin-top: 1.4rem; }
+.cardLink { text-decoration: none; color: inherit; display: block; }
+.section { margin-top: 2.6rem; }
+.section h2 { font-size: 1.7rem; margin: 0.3rem 0 0.8rem; color: var(--navy-900); }
+.prose { max-width: 72ch; line-height: 1.7; color: var(--ink); }
+.prose p { margin: 0 0 1rem; }
+.factGrid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1rem; margin-top: 1.2rem; }
+.fact {
+  background: var(--card); border-radius: 18px; box-shadow: var(--shadow); padding: 1.2rem 1.3rem;
+  transition: transform 0.22s ease, box-shadow 0.22s ease;
+}
+.fact:hover { transform: translateY(-4px); box-shadow: var(--shadow-lift); }
+.factImg { width: calc(100% + 2.6rem); margin: -1.2rem -1.3rem 0.9rem; height: 130px; object-fit: cover; display: block; }
+.fact { overflow: hidden; }
+.fact h3 { margin: 0 0 0.4rem; color: var(--navy-900); font-size: 1.02rem; }
+.fact p { margin: 0; color: var(--muted); font-size: 0.92rem; line-height: 1.6; }
+.routeList { display: grid; gap: 0.7rem; margin-top: 1rem; }
+.routeRow {
+  display: flex; justify-content: space-between; align-items: center; gap: 1rem; flex-wrap: wrap;
+  background: var(--card); border-radius: 14px; box-shadow: var(--shadow); padding: 0.9rem 1.1rem;
+}
+.routeRow strong { color: var(--navy-900); }
+.routeMeta { color: var(--muted); font-size: 0.88rem; }
+.fare { font-weight: 800; color: var(--navy-700); }
+.ctaRow { display: flex; gap: 0.8rem; flex-wrap: wrap; margin-top: 1.4rem; }
+.searchBox { margin-top: 1.4rem; }
+.searchInput {
+  width: 100%; font: inherit; padding: 0.85rem 1.05rem;
+  border: 1.5px solid var(--line); border-radius: 14px; background: #fff;
+}
+.searchInput:focus-visible { outline: 3px solid rgba(34, 184, 230, 0.55); outline-offset: 1px; }
+.faqGroup { margin-top: 2rem; }
+.faqGroup h2 { font-size: 1.35rem; color: var(--navy-900); margin: 0 0 0.8rem; }
+.faq {
+  background: var(--card); border-radius: 14px; box-shadow: var(--shadow);
+  margin-bottom: 0.65rem; overflow: hidden;
+}
+.faq summary {
+  cursor: pointer; font-weight: 800; color: var(--navy-900);
+  padding: 1rem 1.2rem; list-style-position: inside;
+}
+.faq summary:focus-visible { outline: 3px solid rgba(34, 184, 230, 0.55); outline-offset: -3px; }
+.faqBody { padding: 0 1.2rem 1.1rem; color: var(--ink); line-height: 1.65; }
+.faqBody p { margin: 0 0 0.7rem; }
+.faqBody ul { margin: 0 0 0.7rem; padding-left: 1.15rem; }
+@media (max-width: 1020px) { .grid { grid-template-columns: repeat(3, 1fr); } }
+@media (max-width: 760px) {
+  .grid { grid-template-columns: repeat(2, 1fr); }
+  .factGrid { grid-template-columns: 1fr; }
+  .heroCopy { padding: 1.8rem 1.4rem 1.5rem; }
+}
+@media (max-width: 480px) { .grid { grid-template-columns: 1fr; } }
+@media (prefers-reduced-motion: reduce) {
+  .fact { transition: none; }
+  .fact:hover { transform: none; }
+}
