@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 500" role="img" aria-label="Baggage illustration"><title>Baggage</title>
+<defs><linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#041E36"/><stop offset=".6" stop-color="#0E5A8A"/><stop offset="1" stop-color="#2E86C9"/></linearGradient></defs>
+<rect width="800" height="500" fill="url(#sky)"/><ellipse cx="201" cy="90" rx="120" ry="31.200000000000003" fill="#ffffff" opacity="0.16"/><ellipse cx="411" cy="60" rx="90" ry="23.400000000000002" fill="#ffffff" opacity="0.21000000000000002"/><ellipse cx="671" cy="100" rx="140" ry="36.4" fill="#ffffff" opacity="0.26"/><ellipse cx="11" cy="55" rx="80" ry="20.8" fill="#ffffff" opacity="0.16"/><ellipse cx="291" cy="150" rx="70" ry="18.2" fill="#ffffff" opacity="0.21000000000000002"/><ellipse cx="761" cy="160" rx="90" ry="23.400000000000002" fill="#ffffff" opacity="0.26"/><g transform="translate(24 20) scale(0.7)" opacity="0.85" fill="none" stroke-linecap="round">
+<path d="M0 60 C70 18 150 4 235 14" stroke="#22B8E6" stroke-width="13"/>
+<path d="M-6 84 C64 44 140 30 220 38" stroke="#2E86C9" stroke-width="11"/>
+<path d="M-2 106 C58 72 124 58 196 64" stroke="#062C4F" stroke-width="9"/></g><g transform="translate(206 34) rotate(-18) scale(0.45)"><path d="M0 0 L46 -7 L96 -34 L104 -30 L72 2 L118 4 L126 12 L70 16 L52 34 L42 32 L48 15 L8 12 L-14 22 L-20 16 L-6 6 Z" fill="#fff"/></g>
+<g><rect x="90" y="368" width="620" height="42" rx="21" fill="#062C4F"/><path d="M120 389 L680 389" stroke="#22B8E6" stroke-width="5" stroke-dasharray="26 18"/>
+<g><rect x="170" y="238" width="130" height="132" rx="18" fill="#2E86C9"/><path d="M205 238 v-34 h60 v34" stroke="#fff" stroke-width="10" fill="none"/><path d="M170 292 h130" stroke="#062C4F" stroke-width="8"/></g>
+<g><rect x="350" y="262" width="108" height="108" rx="16" fill="#F59E0B"/><path d="M380 262 v-28 h48 v28" stroke="#fff" stroke-width="9" fill="none"/></g>
+<g><rect x="510" y="226" width="140" height="144" rx="18" fill="#062C4F"/><path d="M548 226 v-36 h64 v36" stroke="#fff" stroke-width="10" fill="none"/><path d="M510 286 h140" stroke="#22B8E6" stroke-width="8"/></g></g>
+<rect y="440" width="800" height="60" fill="#041E36"/><path d="M0 440 L800 440" stroke="#22B8E6" stroke-width="3"/>
+<text x="36" y="480" font-family="Sora,Arial,sans-serif" font-size="26" font-weight="800" font-style="italic" fill="#fff">BAGGAGE</text></svg>

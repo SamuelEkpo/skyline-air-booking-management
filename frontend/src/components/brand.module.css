@@ -1,0 +1,26 @@
+.logo { display: inline-flex; align-items: center; gap: 0.55rem; }
+.mark { width: 58px; height: auto; flex: 0 0 auto; }
+.wordmark {
+  font-family: var(--font-display);
+  font-style: italic;
+  font-weight: 800;
+  font-size: 1.45rem;
+  letter-spacing: 0.01em;
+  line-height: 1;
+  color: var(--navy-900);
+}
+.wordmark small {
+  display: block;
+  font-style: normal;
+  font-size: 0.62rem;
+  font-weight: 700;
+  letter-spacing: 0.52em;
+  color: var(--sky-500);
+  margin-top: 0.18rem;
+}
+.light .wordmark { color: #fff; }
+.light .wordmark small { color: var(--cyan); }
+@media (max-width: 560px) {
+  .mark { width: 46px; }
+  .wordmark { font-size: 1.2rem; }
+}

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 500" role="img" aria-label="Check-in illustration"><title>Check-in</title>
+<defs><linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0A2A52"/><stop offset=".6" stop-color="#1B6FB8"/><stop offset="1" stop-color="#7FC4EC"/></linearGradient></defs>
+<rect width="800" height="500" fill="url(#sky)"/><ellipse cx="164" cy="90" rx="120" ry="31.200000000000003" fill="#ffffff" opacity="0.16"/><ellipse cx="374" cy="60" rx="90" ry="23.400000000000002" fill="#ffffff" opacity="0.21000000000000002"/><ellipse cx="634" cy="100" rx="140" ry="36.4" fill="#ffffff" opacity="0.26"/><ellipse cx="774" cy="55" rx="80" ry="20.8" fill="#ffffff" opacity="0.16"/><ellipse cx="254" cy="150" rx="70" ry="18.2" fill="#ffffff" opacity="0.21000000000000002"/><ellipse cx="724" cy="160" rx="90" ry="23.400000000000002" fill="#ffffff" opacity="0.26"/><g transform="translate(24 20) scale(0.7)" opacity="0.85" fill="none" stroke-linecap="round">
+<path d="M0 60 C70 18 150 4 235 14" stroke="#22B8E6" stroke-width="13"/>
+<path d="M-6 84 C64 44 140 30 220 38" stroke="#2E86C9" stroke-width="11"/>
+<path d="M-2 106 C58 72 124 58 196 64" stroke="#062C4F" stroke-width="9"/></g><g transform="translate(206 34) rotate(-18) scale(0.45)"><path d="M0 0 L46 -7 L96 -34 L104 -30 L72 2 L118 4 L126 12 L70 16 L52 34 L42 32 L48 15 L8 12 L-14 22 L-20 16 L-6 6 Z" fill="#fff"/></g>
+<g><rect x="150" y="320" width="500" height="120" rx="14" fill="#ffffff"/><rect x="150" y="320" width="500" height="34" rx="14" fill="#2E86C9"/>
+<rect x="330" y="190" width="140" height="96" rx="10" fill="#062C4F"/><rect x="342" y="202" width="116" height="62" rx="6" fill="#22B8E6" opacity=".8"/>
+<g transform="translate(368 222) rotate(-18) scale(0.45)"><path d="M0 0 L46 -7 L96 -34 L104 -30 L72 2 L118 4 L126 12 L70 16 L52 34 L42 32 L48 15 L8 12 L-14 22 L-20 16 L-6 6 Z" fill="#ffffff"/></g><rect x="386" y="286" width="28" height="34" fill="#062C4F"/>
+<circle cx="240" cy="262" r="30" fill="#FFD9B3"/><path d="M196 340 C200 296 280 296 284 340 Z" fill="#062C4F"/>
+<circle cx="560" cy="262" r="30" fill="#C68863"/><path d="M516 340 C520 296 600 296 604 340 Z" fill="#2E86C9"/></g>
+<rect y="440" width="800" height="60" fill="#041E36"/><path d="M0 440 L800 440" stroke="#22B8E6" stroke-width="3"/>
+<text x="36" y="480" font-family="Sora,Arial,sans-serif" font-size="26" font-weight="800" font-style="italic" fill="#fff">CHECK-IN</text></svg>

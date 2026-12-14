@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" role="img" aria-label="Skyline Air — Fly smarter. Manage better.">
+<defs><linearGradient id="sky" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#041E36"/><stop offset=".55" stop-color="#0A4D8C"/><stop offset="1" stop-color="#2E86C9"/></linearGradient></defs>
+<rect width="1200" height="630" fill="url(#sky)"/><ellipse cx="238" cy="90" rx="120" ry="31.200000000000003" fill="#ffffff" opacity="0.16"/><ellipse cx="448" cy="60" rx="90" ry="23.400000000000002" fill="#ffffff" opacity="0.21000000000000002"/><ellipse cx="708" cy="100" rx="140" ry="36.4" fill="#ffffff" opacity="0.26"/><ellipse cx="848" cy="55" rx="80" ry="20.8" fill="#ffffff" opacity="0.16"/><ellipse cx="328" cy="150" rx="70" ry="18.2" fill="#ffffff" opacity="0.21000000000000002"/><ellipse cx="798" cy="160" rx="90" ry="23.400000000000002" fill="#ffffff" opacity="0.26"/>
+<g transform="translate(70 90) scale(1.25)" opacity="1" fill="none" stroke-linecap="round">
+<path d="M0 60 C70 18 150 4 235 14" stroke="#22B8E6" stroke-width="13"/>
+<path d="M-6 84 C64 44 140 30 220 38" stroke="#2E86C9" stroke-width="11"/>
+<path d="M-2 106 C58 72 124 58 196 64" stroke="#062C4F" stroke-width="9"/></g><g transform="translate(372 78) rotate(-18) scale(0.75)"><path d="M0 0 L46 -7 L96 -34 L104 -30 L72 2 L118 4 L126 12 L70 16 L52 34 L42 32 L48 15 L8 12 L-14 22 L-20 16 L-6 6 Z" fill="#fff"/></g>
+<text x="80" y="380" font-family="Sora,Arial,sans-serif" font-size="104" font-weight="800" font-style="italic" fill="#ffffff">SKYLINE AIR</text>
+<text x="84" y="442" font-family="Sora,Arial,sans-serif" font-size="36" font-weight="600" fill="#22B8E6">Smarter Aviation Management. Higher Possibilities.</text>
+<text x="84" y="506" font-family="Sora,Arial,sans-serif" font-size="27" font-weight="700" fill="#DCEAF5" letter-spacing="4">BOOK • MANAGE • OPERATE • GROW</text>
+<text x="84" y="566" font-family="Sora,Arial,sans-serif" font-size="24" font-weight="600" fill="#ffffff" letter-spacing="3">FLY SMARTER. MANAGE BETTER.</text>
+</svg>

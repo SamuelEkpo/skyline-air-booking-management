@@ -103,15 +103,24 @@ export function LiveBoard({
       </div>
 
       {loading && !board && (
-        <div style={{ padding: "0 1.25rem 1rem" }}>
+        <div className="board-skeletons">
           <div className="skeleton" />
           <div className="skeleton" />
         </div>
       )}
 
       {board && rows.length === 0 && (
-        <div className="empty-state" style={{ border: 0, borderTop: "1px solid var(--line)", borderRadius: 0 }}>
+        <div className="board-empty">
           No {mode} on the board today yet — flights appear here as operations publish them.
+        </div>
+      )}
+
+      {rows.length > 0 && (
+        <div className="board-cols" aria-hidden="true">
+          <span>Flight</span>
+          <span>Route</span>
+          <span>{mode === "departures" ? "Departs" : "Arrives"}</span>
+          <span>Status</span>
         </div>
       )}
 
@@ -125,7 +134,7 @@ export function LiveBoard({
               <span className="fr-route">
                 {airportCity(airports, f.origin)} → {airportCity(airports, f.destination)}
               </span>
-              <span className="fr-sub" style={{ display: "block" }}>
+              <span className="fr-sub">
                 {f.aircraft ?? f.airline} · {f.origin} → {f.destination}
               </span>
             </span>
@@ -289,14 +298,14 @@ export function FlightProgressPanel({
               </div>
             </div>
           </div>
-          <p style={{ color: "var(--muted)", fontSize: "0.82rem", margin: "0.8rem 0 0" }}>
+          <p className="track-note">
             Position is estimated from the flight&apos;s schedule and live status in Skyline Air&apos;s
             operations system. Live satellite tracking (FlightAware) is not connected yet — when it is,
             this panel will show the aircraft&apos;s real position, altitude and speed.
           </p>
         </>
       ) : (
-        <p style={{ color: "var(--muted)", margin: "0.9rem 0 0" }}>
+        <p className="track-cancelled">
           This flight was cancelled — no progress to show. See Manage booking for your options.
         </p>
       )}

@@ -4,6 +4,9 @@ import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { FlightBoard, LiveBoard, fetchBoard } from "../components/live";
+import FareCard from "../components/FareCard";
+import { DestinationCard, OfferCard } from "../components/cards";
+import { CABIN_IMAGES, EXPERIENCE_IMAGES, HERO_IMAGE } from "../lib/images";
 import {
   Airport,
   Booking,
@@ -83,70 +86,6 @@ function SeatPicker({
         <span><span className="seat-swatch taken" /> Taken</span>
       </div>
     </div>
-  );
-}
-
-function FlightCard({
-  flight,
-  airports,
-  selected,
-  onSelect,
-  index,
-}: {
-  flight: Flight;
-  airports: Airport[];
-  selected: boolean;
-  onSelect: () => void;
-  index: number;
-}) {
-  const low = flight.availableSeats <= 12;
-  return (
-    <article className={`flight-card${selected ? " selected" : ""}`} style={{ animationDelay: `${index * 70}ms` }}>
-      <div>
-        <div className="flight-main">
-          <div className="time-block">
-            <div className="time">{formatTime(flight.departureAt)}</div>
-            <div className="code">{flight.origin}</div>
-            <div className="city">{airportCity(airports, flight.origin)}</div>
-          </div>
-          <div className="flight-path">
-            {formatDuration(flight.durationMinutes)}
-            <div className="line" />
-            Non-stop
-          </div>
-          <div className="time-block">
-            <div className="time">{formatTime(flight.arrivalAt)}</div>
-            <div className="code">{flight.destination}</div>
-            <div className="city">{airportCity(airports, flight.destination)}</div>
-          </div>
-        </div>
-        <div className="flight-meta" style={{ marginTop: "0.7rem" }}>
-          <span>
-            {flight.airline} · {flight.flightNumber}
-          </span>
-          {flight.aircraft && <span>{flight.aircraft}</span>}
-          <span>{formatDate(flight.departureAt)}</span>
-          <span className={`badge ${low ? "badge-amber" : "badge-green"}`}>
-            {flight.availableSeats} seats left
-          </span>
-        </div>
-      </div>
-      <div className="flight-side">
-        <div className="price">
-          {formatMoney(flight.price, flight.currency)}
-          <small>per passenger · Economy</small>
-          {flight.fareClasses && (
-            <small>
-              Business {formatMoney(flight.fareClasses.find((c) => c.fareClass === "BUSINESS")?.price ?? flight.price, flight.currency)}
-              {" · "}First {formatMoney(flight.fareClasses.find((c) => c.fareClass === "FIRST")?.price ?? flight.price, flight.currency)}
-            </small>
-          )}
-        </div>
-        <button type="button" className="btn btn-gold btn-sm" onClick={onSelect}>
-          {selected ? "Selected ✓" : "Select flight"}
-        </button>
-      </div>
-    </article>
   );
 }
 
@@ -469,14 +408,6 @@ export default function HomePage() {
   }
   const routeRows = [...routeMap.values()].slice(0, 8);
 
-  const offerGradient = (code: string): string =>
-    ({
-      LHR: "linear-gradient(140deg, #2e86c9, #0a4d8c 70%)",
-      DXB: "linear-gradient(140deg, #fb923c, #b45309 75%)",
-      ACC: "linear-gradient(140deg, #0e9f6e, #065f46 75%)",
-      LOS: "linear-gradient(140deg, #f59e0b, #92400e 75%)",
-    })[code] ?? "linear-gradient(140deg, #2e86c9, #0a4d8c 70%)";
-
   const offerCategory = (o: { origin: string; destination: string }): string => {
     const dest = airports.find((a) => a.code === o.destination);
     if (dest?.country === "Nigeria") return "Domestic";
@@ -484,55 +415,76 @@ export default function HomePage() {
     return "International";
   };
 
+  // Cheapest live fare into each destination, from today's board
+  // routes first, then this week's searched offers. Destinations
+  // with neither simply invite a search — no fare is invented.
+  function destinationFare(code: string): { price: string; currency: string; fromCity: string } | null {
+    const route = routeRows
+      .filter((r) => r.destination === code)
+      .sort((a, b) => Number(a.price) - Number(b.price))[0];
+    if (route) return { price: route.price, currency: route.currency, fromCity: airportCity(airports, route.origin) };
+    const offer = offers.find((o) => o.destination === code);
+    if (offer)
+      return { price: offer.flight.price, currency: offer.flight.currency, fromCity: airportCity(airports, offer.origin) };
+    return null;
+  }
+
+  function selectDestination(code: string) {
+    if (code === origin) setOrigin(destination);
+    setDestination(code);
+    setWidgetTab("book");
+    widgetRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  // Checked-baggage allowance per cabin, mirroring the e-ticket
+  // policy in backend/src/tickets.ts (baggageFor).
+  const cabinBaggage: Record<FareClass, string> = {
+    ECONOMY: "1 checked bag (23 kg) + 1 carry-on (7 kg)",
+    PREMIUM_ECONOMY: "2 checked bags (23 kg each) + 1 carry-on (7 kg)",
+    BUSINESS: "2 checked bags (32 kg each) + 1 carry-on (10 kg)",
+    FIRST: "3 checked bags (32 kg each) + 1 carry-on (10 kg)",
+  };
+
   return (
     <>
       <main className="container">
-        <section className="hero-landing">
+        <section className="hero">
+          {/* eslint-disable-next-line @next/next/no-img-element -- SVG illustration asset */}
+          <img className="hero-img" src={HERO_IMAGE.src} alt={HERO_IMAGE.alt} width={1600} height={900} />
           <div className="hero-copy">
-            <span className="hero-pill">★ Rated for comfort &amp; care across West Africa</span>
+            <span className="hero-pill">Book &middot; Manage &middot; Operate &middot; Grow</span>
             <h1 className="display">
               Nigeria&apos;s Wings,
               <br />
               <span>The World&apos;s Sky.</span>
             </h1>
             <p>
-              From Lagos to London, Abuja to Accra — Skyline Air connects the cities you love with honest
-              fares, generous baggage and crews who treat every seat like home.
+              From Lagos to London, Abuja to Accra — search live fares, choose your seat, check in
+              online and manage your whole trip in one place.
             </p>
             <div className="hero-stats">
               <div>
                 <b>{airports.length}</b>
                 <span>Destinations</span>
               </div>
+              {board && board.departures.length > 0 && (
+                <div>
+                  <b>{board.departures.length}</b>
+                  <span>Flights today</span>
+                </div>
+              )}
               <div>
-                <b>{board ? board.departures.length : "—"}</b>
-                <span>Flights today</span>
+                <b>{FARE_CLASSES.length}</b>
+                <span>Cabin classes</span>
               </div>
               <div>
                 <b>23 kg</b>
-                <span>Checked baggage</span>
-              </div>
-              <div>
-                <b>4</b>
-                <span>Cabin classes</span>
+                <span>Economy checked bag</span>
               </div>
             </div>
-          </div>
-          <div className="hero-visual" aria-hidden="true">
-            <div className="sun" />
-            <div className="cloudband" style={{ bottom: "16%" }} />
-            <div className="cloudband" style={{ bottom: "4%", opacity: 0.8 }} />
-            <svg className="plane-hero" viewBox="0 0 640 360" fill="none">
-              <path
-                d="M60 250 L560 90 L470 250 L400 205 L330 300 L300 215 L150 280 Z"
-                fill="#ffffff"
-                opacity="0.95"
-              />
-              <path d="M300 215 L330 300 L372 232 L400 205 Z" fill="#0a4d8c" opacity="0.85" />
-              <circle cx="430" cy="168" r="7" fill="#0a4d8c" opacity="0.7" />
-              <circle cx="462" cy="158" r="7" fill="#0a4d8c" opacity="0.7" />
-              <circle cx="494" cy="148" r="7" fill="#0a4d8c" opacity="0.7" />
-            </svg>
+            <p className="hero-tagline">
+              Fly smarter. <em>Manage better.</em>
+            </p>
           </div>
         </section>
 
@@ -545,7 +497,8 @@ export default function HomePage() {
           ))}
         </div>
 
-        <div className="booking-widget" ref={widgetRef}>
+        <div className="widget-overlap">
+        <div className="booking-widget" id="book" ref={widgetRef}>
           <div className="widget-tabs" role="tablist" aria-label="Booking widget">
             {(
               [
@@ -582,13 +535,12 @@ export default function HomePage() {
                 </label>
                 <button
                   type="submit"
-                  className={`btn ${widgetTab === "checkin" ? "btn-gold" : "btn-primary"}`}
-                  style={{ width: "auto", marginTop: 0 }}
+                  className={`btn btn-auto ${widgetTab === "checkin" ? "btn-gold" : "btn-primary"}`}
                 >
                   {widgetTab === "checkin" ? "Check in" : "Retrieve booking"}
                 </button>
               </form>
-              <p className="live-src" style={{ marginTop: "0.7rem" }}>
+              <p className="live-src retrieve-note">
                 {widgetTab === "checkin"
                   ? "Online check-in opens 48 hours before departure and closes 60 minutes before. Enter your booking reference to continue to check-in."
                   : "Enter the reference from your confirmation to view your trip, change your flight or cancel."}
@@ -669,10 +621,12 @@ export default function HomePage() {
           )}
         </div>
 
+        </div>
+
         {error && <div className="error-box">{error}</div>}
 
         {searching && (
-          <div style={{ marginTop: "2rem" }} aria-label="Loading results">
+          <div className="skeleton-stack" aria-label="Loading results">
             <div className="skeleton" />
             <div className="skeleton" />
             <div className="skeleton" />
@@ -695,12 +649,11 @@ export default function HomePage() {
                 No flights on this route for that date yet. Try another date — we fly most routes daily.
               </div>
             )}
-            {outbound.map((f, i) => (
-              <FlightCard
+            {outbound.map((f) => (
+              <FareCard
                 key={f.id}
                 flight={f}
                 airports={airports}
-                index={i}
                 selected={selectedOut?.id === f.id}
                 onSelect={() => setSelectedOut(f)}
               />
@@ -718,12 +671,11 @@ export default function HomePage() {
                 {returnFlights.length} return flight{returnFlights.length === 1 ? "" : "s"} · {formatDate(returnDate)}
               </span>
             </div>
-            {returnFlights.map((f, i) => (
-              <FlightCard
+            {returnFlights.map((f) => (
+              <FareCard
                 key={f.id}
                 flight={f}
                 airports={airports}
-                index={i}
                 selected={selectedRet?.id === f.id}
                 onSelect={() => setSelectedRet(f)}
               />
@@ -735,7 +687,7 @@ export default function HomePage() {
           <div ref={bookingRef}>
             <form className="panel" onSubmit={book}>
               <h2>Passenger details</h2>
-              <p style={{ color: "var(--muted)", marginTop: "-0.4rem" }}>
+              <p className="panel-sub">
                 {selectedOut.flightNumber}: {selectedOut.origin} → {selectedOut.destination} ·{" "}
                 {formatDate(selectedOut.departureAt)} · departs {formatTime(selectedOut.departureAt)}
                 {tripType === "ROUND_TRIP" && selectedRet && (
@@ -772,7 +724,7 @@ export default function HomePage() {
               </div>
 
               {travellers.map((t, i) => (
-                <div className="form-grid" key={i} style={{ marginTop: "0.8rem" }}>
+                <div className="form-grid form-grid-spaced" key={i}>
                   <label className="field">
                     Passenger {i + 1} — first name
                     <input
@@ -803,7 +755,7 @@ export default function HomePage() {
                   </label>
                 </div>
               ))}
-              <p style={{ color: "var(--muted)", fontSize: "0.88rem" }}>
+              <p className="muted-note">
                 Children pay 75% of the class fare; infants pay 10% and travel on an adult&apos;s lap
                 (no seat, one infant per adult). These are Skyline&apos;s published fare rules — the
                 server applies them and the confirmation shows the exact total.
@@ -813,14 +765,14 @@ export default function HomePage() {
                 <SeatPicker map={seatMap} fareClass={fareClass} selected={selectedSeats} max={seatedCount} onToggle={toggleSeat} />
               )}
               {tripType === "ROUND_TRIP" && selectedRet && (
-                <p style={{ color: "var(--muted)", fontSize: "0.88rem" }}>
+                <p className="muted-note">
                   Seat picks apply to the outbound flight; return seats are assigned at check-in.
                 </p>
               )}
 
               {duplicate && (
-                <div className="notice notice-amber" role="alert" style={{ display: "flex", gap: "0.7rem", alignItems: "center", flexWrap: "wrap" }}>
-                  <span style={{ fontWeight: 600 }}>{duplicate.message}</span>
+                <div className="notice notice-amber notice-row" role="alert">
+                  <span className="notice-strong">{duplicate.message}</span>
                   <button type="button" className="btn btn-gold btn-sm" disabled={bookingBusy} onClick={() => void submitBooking(true)}>
                     Book anyway
                   </button>
@@ -857,8 +809,8 @@ export default function HomePage() {
         {bookings && (
           <section className="panel confirmation">
             <div className="confirm-check">✓</div>
-            <h2 style={{ margin: "0 0 0.2rem" }}>You&apos;re booked, {bookings[0].passenger.firstName}!</h2>
-            <p style={{ color: "var(--muted)", margin: 0 }}>
+            <h2 className="confirm-title">You&apos;re booked, {bookings[0].passenger.firstName}!</h2>
+            <p className="confirm-sub">
               Keep your booking reference{bookings.length > 1 ? "s" : ""} — you&apos;ll need{" "}
               {bookings.length > 1 ? "them" : "it"} to manage your trip.
             </p>
@@ -880,7 +832,7 @@ export default function HomePage() {
                   <dt>Travellers</dt>
                   <dd>
                     {b.passengers && b.passengers.length > 0 ? (
-                      <ul style={{ margin: 0, paddingLeft: "1.1rem" }}>
+                      <ul className="traveller-list">
                         {b.passengers.map((p) => (
                           <li key={p.id}>
                             {p.firstName} {p.lastName} — {PASSENGER_TYPES.find((pt) => pt.value === p.type)?.label ?? p.type}
@@ -908,7 +860,7 @@ export default function HomePage() {
                 </dl>
               </div>
             ))}
-            <div style={{ marginTop: "1.4rem", display: "flex", gap: "0.7rem", justifyContent: "center", flexWrap: "wrap" }}>
+            <div className="confirm-actions">
               <Link className="btn btn-ghost" href="/manage">
                 Manage your booking
               </Link>
@@ -932,70 +884,79 @@ export default function HomePage() {
 
         {offers.length > 0 && (
           <section id="offers">
-            <div className="section-head" style={{ display: "flex", alignItems: "flex-end", gap: "1rem", flexWrap: "wrap" }}>
+            <div className="section-head section-head-row">
               <div>
                 <span className="label">Hand-picked for you</span>
                 <h2 className="display">Best offers this week</h2>
               </div>
-              <span className="live-src" style={{ marginLeft: "auto" }}>
+              <span className="live-src section-head-note">
                 Live fares from search · {formatDate(datePlus(7))}
               </span>
             </div>
             <div className="offers-grid">
-              {offers.map((o, i) => (
-                <article className="offer-card" key={`${o.origin}-${o.destination}`} style={{ animationDelay: `${i * 80}ms` }}>
-                  <div className="offer-thumb" style={{ background: offerGradient(o.destination) }}>
-                    <span className="offer-city">{airportCity(airports, o.destination)}</span>
-                    <svg width="90" height="90" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                      <path d="M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z" stroke="#fff" strokeWidth="1.4" strokeLinejoin="round" />
-                    </svg>
-                  </div>
-                  <div className="offer-body">
-                    <span className={`badge ${o.destination === "ACC" ? "badge-green" : o.destination === "LOS" ? "badge-sky" : "badge-amber"}`} style={{ alignSelf: "flex-start" }}>
-                      {offerCategory(o)}
-                    </span>
-                    <h3>
-                      {airportCity(airports, o.origin)} → {airportCity(airports, o.destination)}
-                    </h3>
-                    <span className="offer-sub">
-                      {airports.find((a) => a.code === o.destination)?.name ?? o.destination} ·{" "}
-                      {formatDuration(o.flight.durationMinutes)} · {o.flight.flightNumber}
-                    </span>
-                    <div className="offer-foot">
-                      <span>
-                        <span className="from">one-way from</span>
-                        <span className="amount">{formatMoney(o.flight.price, o.flight.currency)}</span>
-                      </span>
-                      <button
-                        type="button"
-                        className="arrow-btn"
-                        aria-label={`Book ${o.origin} to ${o.destination}`}
-                        onClick={() => bookOffer(o)}
-                      >
-                        →
-                      </button>
-                    </div>
-                  </div>
-                </article>
+              {offers.map((o) => (
+                <OfferCard
+                  key={`${o.origin}-${o.destination}`}
+                  offer={o}
+                  airports={airports}
+                  category={offerCategory(o)}
+                  onBook={() => bookOffer(o)}
+                />
               ))}
             </div>
           </section>
         )}
 
-        <div className="trust-bar">
-          <span>✓ Seats held the moment you confirm</span>
-          <span>✓ Manage or cancel online in minutes</span>
-          <span>✓ Pay in Naira, no hidden FX fees</span>
-          <span>✓ E-ticket &amp; QR boarding pass included</span>
+        <div className="trust-strip">
+          <span><span className="tick">✓</span>Seats held the moment you confirm</span>
+          <span><span className="tick">✓</span>Online check-in opens 48 hours before departure</span>
+          <span><span className="tick">✓</span>E-ticket with QR boarding pass</span>
+          <span><span className="tick">✓</span>Manage or cancel online with your reference</span>
         </div>
 
+        <section id="destinations">
+          <div className="section-head">
+            <span className="label">Where we fly</span>
+            <h2 className="display">Destinations</h2>
+          </div>
+          <div className="dest-grid">
+            {airports.map((a) => (
+              <DestinationCard
+                key={a.code}
+                airport={a}
+                fare={destinationFare(a.code)}
+                onSelect={() => selectDestination(a.code)}
+              />
+            ))}
+          </div>
+        </section>
+
+        <section id="cabins">
+          <div className="section-head">
+            <span className="label">On board</span>
+            <h2 className="display">Cabin classes</h2>
+          </div>
+          <div className="cabin-grid">
+            {FARE_CLASSES.map((c) => (
+              <article className="cabin-card" key={c.value}>
+                {/* eslint-disable-next-line @next/next/no-img-element -- SVG illustration asset */}
+                <img src={CABIN_IMAGES[c.value].src} alt={CABIN_IMAGES[c.value].alt} loading="lazy" width={800} height={500} />
+                <div className="cabin-body">
+                  <h3>{c.label}</h3>
+                  <p>Checked baggage: {cabinBaggage[c.value]}.</p>
+                </div>
+              </article>
+            ))}
+          </div>
+        </section>
+
         {routeRows.length > 0 && (
-          <section id="destinations">
+          <section>
             <div className="section-head">
-              <span className="label">Where we fly</span>
+              <span className="label">Live from today&apos;s schedule</span>
               <h2 className="display">Popular routes &amp; one-way fares</h2>
             </div>
-            <div className="table-wrap" style={{ marginTop: "1.1rem" }} id="routes">
+            <div className="table-wrap routes-wrap" id="routes">
               <table className="data">
                 <thead>
                   <tr>
@@ -1012,7 +973,7 @@ export default function HomePage() {
                         <strong>
                           {airportCity(airports, r.origin)} → {airportCity(airports, r.destination)}
                         </strong>{" "}
-                        <span style={{ color: "var(--muted)" }}>
+                        <span className="route-codes">
                           ({r.origin} → {r.destination})
                         </span>
                       </td>
@@ -1025,7 +986,7 @@ export default function HomePage() {
                   ))}
                 </tbody>
               </table>
-              <p style={{ padding: "0 1.2rem 0.9rem", color: "var(--muted)", fontSize: "0.82rem" }}>
+              <p className="table-note">
                 Fares are the cheapest seats on today&apos;s live schedule for each route — search above for
                 the date you want to fly.
               </p>
@@ -1037,26 +998,23 @@ export default function HomePage() {
           {[
             {
               title: "A growing network",
-              body: "Daily flights linking Lagos, Abuja, Port Harcourt, Kano and Enugu — plus Accra, London, Dubai, New York, Atlanta and Johannesburg.",
-              icon: "M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z",
+              body: "Flights linking Lagos, Abuja, Port Harcourt, Kano and Enugu — plus Accra, London, Dubai, New York, Atlanta and Johannesburg.",
+              img: EXPERIENCE_IMAGES.boarding,
             },
             {
               title: "Transparent fares",
-              body: "The price you see is the price you pay — no surprise fees at checkout, and your seats are held the moment you confirm.",
-              icon: "M12 2v20M17 6.5C17 4.6 14.8 4 12 4s-5 1-5 3.5 2 3.2 5 4 5 1.3 5 3.5-2.2 3.5-5 3.5-5-1-5-2.5",
+              body: "Cabin prices are shown side by side before you book, the estimated total updates as you choose, and your seats are held the moment you confirm.",
+              img: EXPERIENCE_IMAGES.baggage,
             },
             {
               title: "Manage in seconds",
-              body: "Changed plans? Retrieve your booking with your reference and cancel in a couple of taps — seats are released instantly.",
-              icon: "M21 12a9 9 0 1 1-2.6-6.4M21 3v6h-6",
+              body: "Changed plans? Retrieve your booking with your reference, check in online from 48 hours before departure, or cancel in a couple of taps.",
+              img: EXPERIENCE_IMAGES.checkin,
             },
-          ].map((f, i) => (
-            <article className="feature" key={f.title} style={{ animationDelay: `${i * 110}ms` }}>
-              <div className="feature-icon">
-                <svg width="21" height="21" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                  <path d={f.icon} stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
-                </svg>
-              </div>
+          ].map((f) => (
+            <article className="feature" key={f.title}>
+              {/* eslint-disable-next-line @next/next/no-img-element -- SVG illustration asset */}
+              <img className="feature-img" src={f.img.src} alt={f.img.alt} loading="lazy" width={800} height={500} />
               <h3>{f.title}</h3>
               <p>{f.body}</p>
             </article>
