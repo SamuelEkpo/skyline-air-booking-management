@@ -430,6 +430,12 @@ app.post("/api/auth/register", async (req: Request, res: Response) => {
     return error(res, 400, "VALIDATION_ERROR", "firstName, lastName, a valid email and a password of at least 8 characters are required.");
   }
   const existing = await prisma.user.findUnique({ where: { email } });
+  // P0 (audit v2): never let public registration claim a staff record.
+  // Passwordless staff fixtures (e.g. seeded ops ADMIN) must only get
+  // credentials via admin provisioning / initial-admin bootstrap.
+  if (existing && existing.role && existing.role !== "PASSENGER") {
+    return error(res, 409, "EMAIL_TAKEN", "An account with this email already exists. Please sign in instead.");
+  }
   if (existing?.passwordHash) {
     return error(res, 409, "EMAIL_TAKEN", "An account with this email already exists. Please sign in instead.");
   }
