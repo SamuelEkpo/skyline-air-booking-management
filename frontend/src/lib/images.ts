@@ -11,7 +11,7 @@ export function destinationImage(code: string, city: string): { src: string; alt
 
 export const HERO_IMAGE = {
   src: "/images/hero-aircraft.svg",
-  alt: "Skyline Air jet climbing over an airport terminal at golden hour",
+  alt: "Skyline Air jet above golden clouds beside a glowing particle globe of Africa and Europe with golden orbit routes",
 };
 
 export const CABIN_IMAGES: Record<string, { src: string; alt: string }> = {
