@@ -32,6 +32,7 @@ import {
   setAdminKey,
   setToken,
 } from "../../lib/api";
+import { HERO_IMAGE } from "../../lib/images";
 import OpsSections from "./ops";
 import FinanceSection from "./finance";
 import AnalyticsSection from "./analytics";
@@ -635,6 +636,135 @@ export default function AdminConsole({ section }: { section: AdminSection }) {
 
   const copy = SECTION_COPY[section];
 
+  // Locked state: full cinematic sign-in screen. Presentation only —
+  // the same signIn / unlockWithKey / lock handlers and role checks
+  // below gate the console; the integrated hero image is reused as-is.
+  if (locked) {
+    return (
+      <main className={styles.loginShell} id="main">
+        <div className={styles.loginCard}>
+          <div className={styles.loginVisual}>
+            {/* eslint-disable-next-line @next/next/no-img-element -- integrated hero asset, reused untouched */}
+            <img
+              className={styles.loginVisualImg}
+              src={HERO_IMAGE.src}
+              alt={HERO_IMAGE.alt}
+              width={1600}
+              height={900}
+              fetchPriority="high"
+              decoding="async"
+            />
+            <div className={styles.loginVisualTop}>
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img src="/images/logo-mark.svg" alt="" width={38} height={38} decoding="async" />
+              <div>
+                <b>Skyline Air</b>
+                <span>Operations console</span>
+              </div>
+            </div>
+            <div className={styles.loginVisualCopy}>
+              <p className={styles.loginEyebrow}>Staff only</p>
+              <h2>
+                Fly smarter. <span>Manage better.</span>
+              </h2>
+              <p>
+                Flights, bookings, fleet, finance and support — one console, gated by your staff
+                role&rsquo;s permissions and audit-logged.
+              </p>
+            </div>
+          </div>
+          <div className={styles.loginFormSide}>
+            {identity?.kind === "staff" ? (
+              <>
+                <p className={styles.loginKicker}>Signed in</p>
+                <h1>Console not available to this role</h1>
+                <p className={styles.loginNote}>
+                  Signed in as {identity.user.firstName} {identity.user.lastName} (
+                  {identity.user.email} · {identity.user.role}). This account cannot open the
+                  operations console — sign out and use an account whose role includes console
+                  access, or use the integration key below.
+                </p>
+                {error && <div className="error-box">{error}</div>}
+                <button type="button" className={styles.loginGhostBtn} onClick={lock}>
+                  Sign out
+                </button>
+              </>
+            ) : (
+              <>
+                <p className={styles.loginKicker}>Welcome back</p>
+                <h1>Staff sign in</h1>
+                <p className={styles.loginNote}>
+                  Sign in with your staff email and password to view operations data. What you can
+                  see and do follows your role&rsquo;s permissions.
+                </p>
+                {error && <div className="error-box">{error}</div>}
+                {authError && <div className="error-box">{authError}</div>}
+                <form onSubmit={signIn} className={styles.loginForm}>
+                  <label className={styles.loginField}>
+                    Staff email
+                    <input
+                      type="email"
+                      value={emailInput}
+                      onChange={(e) => setEmailInput(e.target.value)}
+                      required
+                      autoComplete="username"
+                      placeholder="you@skylineair.example"
+                    />
+                  </label>
+                  <label className={styles.loginField}>
+                    Password
+                    <input
+                      type="password"
+                      value={passwordInput}
+                      onChange={(e) => setPasswordInput(e.target.value)}
+                      required
+                      autoComplete="current-password"
+                      placeholder="Your staff password"
+                    />
+                  </label>
+                  <button
+                    type="submit"
+                    className={styles.loginSubmit}
+                    disabled={authBusy || loading}
+                  >
+                    {authBusy ? "Signing in…" : "Sign in to console"}
+                    <span aria-hidden="true">→</span>
+                  </button>
+                </form>
+              </>
+            )}
+            <details className={styles.loginKeyBox}>
+              <summary>Use an integration key instead</summary>
+              <p>
+                For integrations and break-glass access only. The key is kept only for this browser
+                tab.
+              </p>
+              <form onSubmit={unlockWithKey} className={styles.loginForm}>
+                <label className={styles.loginField}>
+                  Integration key
+                  <input
+                    type="password"
+                    value={keyInput}
+                    onChange={(e) => setKeyInput(e.target.value)}
+                    required
+                    autoComplete="off"
+                    placeholder="Admin API key"
+                  />
+                </label>
+                <button type="submit" className={styles.loginGhostBtn} disabled={loading}>
+                  {loading ? "Checking…" : "Unlock with key"}
+                </button>
+              </form>
+            </details>
+            <p className={styles.loginFoot}>
+              Card payments run in Flutterwave TEST mode — booked value is never collected revenue.
+            </p>
+          </div>
+        </div>
+      </main>
+    );
+  }
+
   return (
     <div className={styles.shell}>
       <aside className={styles.sidebar}>
@@ -721,88 +851,6 @@ export default function AdminConsole({ section }: { section: AdminSection }) {
       </div>
 
       {error && <div className="error-box">{error}</div>}
-
-      {locked && (
-        <div className={`panel ${styles.maxw520}`}>
-          {identity?.kind === "staff" ? (
-            <>
-              <h2 className={styles.mt0}>🔒 Console not available to this role</h2>
-              <p className={styles.muted}>
-                Signed in as {identity.user.firstName} {identity.user.lastName} (
-                {identity.user.email} · {identity.user.role}). This account cannot open the
-                operations console — sign out and use an account whose role includes console
-                access, or use the integration key below.
-              </p>
-              <button type="button" className="btn btn-ghost" onClick={lock}>
-                Sign out
-              </button>
-            </>
-          ) : (
-            <>
-              <h2 className={styles.mt0}>🔒 Staff sign in</h2>
-              <p className={styles.muted}>
-                Sign in with your staff email and password to view operations data. What you can
-                see and do follows your role&rsquo;s permissions.
-              </p>
-              {authError && <div className="error-box">{authError}</div>}
-              <form onSubmit={signIn}>
-                <label className="field">
-                  Staff email
-                  <input
-                    type="email"
-                    value={emailInput}
-                    onChange={(e) => setEmailInput(e.target.value)}
-                    required
-                    autoComplete="username"
-                    placeholder="you@skylineair.example"
-                  />
-                </label>
-                <label className="field">
-                  Password
-                  <input
-                    type="password"
-                    value={passwordInput}
-                    onChange={(e) => setPasswordInput(e.target.value)}
-                    required
-                    autoComplete="current-password"
-                    placeholder="Your staff password"
-                  />
-                </label>
-                <button
-                  type="submit"
-                  className={`btn btn-primary ${styles.mt1}`}
-                  disabled={authBusy || loading}
-                >
-                  {authBusy ? "Signing in…" : "Sign in"}
-                </button>
-              </form>
-            </>
-          )}
-          <details className={styles.mt1}>
-            <summary className={styles.muted}>Use an integration key instead</summary>
-            <p className={styles.muted}>
-              For integrations and break-glass access only. The key is kept only for this browser
-              tab.
-            </p>
-            <form onSubmit={unlockWithKey}>
-              <label className="field">
-                Integration key
-                <input
-                  type="password"
-                  value={keyInput}
-                  onChange={(e) => setKeyInput(e.target.value)}
-                  required
-                  autoComplete="off"
-                  placeholder="Admin API key"
-                />
-              </label>
-              <button type="submit" className={`btn btn-ghost ${styles.mt1}`} disabled={loading}>
-                {loading ? "Checking…" : "Unlock with key"}
-              </button>
-            </form>
-          </details>
-        </div>
-      )}
 
       {loading && !stats && (
         <>
