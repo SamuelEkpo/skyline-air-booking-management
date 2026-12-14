@@ -10,6 +10,7 @@ import {
   AdminStats,
   Airport,
   AuditLog,
+  AuthUser,
   Booking,
   EMPLOYEE_CATEGORIES,
   EMPLOYEE_STATUSES,
@@ -26,7 +27,10 @@ import {
   formatMoney,
   formatTime,
   getAdminKey,
+  getToken,
+  isStaffRole,
   setAdminKey,
+  setToken,
 } from "../../lib/api";
 import OpsSections from "./ops";
 import FinanceSection from "./finance";
@@ -50,6 +54,12 @@ function empStatusBadge(status: string) {
 export type AdminSection =
   | "overview" | "flights" | "fleet" | "network" | "bookings" | "passengers"
   | "finance" | "reports" | "staff" | "support" | "audit";
+
+// How this tab is authorised: a signed-in staff account (primary —
+// email + password at the gate, JWT via lib/api setToken) or the shared
+// integration key (secondary, sessionStorage only). The API accepts
+// either credential and enforces role permissions server-side.
+type ConsoleIdentity = { kind: "staff"; user: AuthUser } | { kind: "key" };
 
 const NAV: { group: string; items: { section: AdminSection; label: string; href: string }[] }[] = [
   { group: "Console", items: [{ section: "overview", label: "Overview", href: "/admin" }] },
@@ -165,14 +175,60 @@ export default function AdminConsole({ section }: { section: AdminSection }) {
   const [loadedAt, setLoadedAt] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  // Phase 3: the dashboard sits behind the admin key. The key is kept in
-  // sessionStorage only (cleared when the tab closes) and sent as the
-  // x-admin-key header by the shared API client.
+  // The console sits behind staff sign-in (email + password, JWT in
+  // localStorage via setToken) with the shared integration key as a
+  // secondary option (sessionStorage only, cleared when the tab
+  // closes). Both are sent by the shared API client; the API decides.
   const [locked, setLocked] = useState(false);
+  const [identity, setIdentity] = useState<ConsoleIdentity | null>(null);
+  const [emailInput, setEmailInput] = useState("");
+  const [passwordInput, setPasswordInput] = useState("");
   const [keyInput, setKeyInput] = useState("");
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  const resetConsoleData = useCallback(() => {
+    setStats(null);
+    setFlights([]);
+    setBookings([]);
+    setAuditLogs([]);
+    setEmployees([]);
+    setEmployeesVisible(false);
+    setEmpWritable(false);
+    setEditingId(null);
+    setEmpNotice(null);
+    setEmpError(null);
+    setPassengers([]);
+    setSelectedPassenger(null);
+    setPassengerBookings(null);
+    setSupportTickets([]);
+    setSupportVisible(false);
+    setOpenSupport(null);
+    setDeliveryLog([]);
+    setCrmProfile(null);
+    setChartBookings([]);
+    setLoadedAt(null);
+  }, []);
 
   const load = useCallback(async () => {
-    if (!getAdminKey()) {
+    // Resolve who this tab is before loading anything: a stored staff
+    // token wins, then the integration key. A passenger token (shared
+    // with /account) never unlocks the console and is left untouched;
+    // an expired/invalid token is dropped.
+    let who: ConsoleIdentity | null = null;
+    if (getToken()) {
+      try {
+        const me = await api<{ user: AuthUser }>("/api/auth/me");
+        if (isStaffRole(me.user.role)) who = { kind: "staff", user: me.user };
+      } catch (err) {
+        const code = (err as { code?: string }).code;
+        if (code === "INVALID_TOKEN" || code === "AUTH_REQUIRED") setToken(null);
+      }
+    }
+    if (!who && getAdminKey()) who = { kind: "key" };
+    setIdentity(who);
+    if (!who) {
+      resetConsoleData();
       setLocked(true);
       setLoading(false);
       return;
@@ -256,69 +312,101 @@ export default function AdminConsole({ section }: { section: AdminSection }) {
       setLoadedAt(new Date().toISOString());
     } catch (err) {
       const message = err instanceof Error ? err.message : "Could not load dashboard data.";
-      if (message.toLowerCase().includes("admin key")) {
-        // Wrong/expired key: drop it and return to the locked state.
-        setAdminKey(null);
+      const code = (err as { code?: string }).code;
+      if (code === "PERMISSION_DENIED" && who.kind === "staff") {
+        // Signed in, but this role may not open the operations console
+        // (admin:dashboard). Keep the identity so the gate can say who
+        // is signed in and offer sign-out, instead of a bare form.
+        resetConsoleData();
         setLocked(true);
-        setStats(null);
-        setFlights([]);
-        setBookings([]);
-        setAuditLogs([]);
-        setEmployees([]);
-        setEmployeesVisible(false);
-        setEmpWritable(false);
-        setPassengers([]);
-        setSelectedPassenger(null);
-        setPassengerBookings(null);
-        setSupportTickets([]);
-        setSupportVisible(false);
-        setOpenSupport(null);
-        setDeliveryLog([]);
-        setCrmProfile(null);
-        setChartBookings([]);
-        setLoadedAt(null);
-        setError("That admin key was not accepted. Please try again.");
+        setError("Your staff role does not have access to the operations console.");
+      } else if (
+        code === "ADMIN_KEY_REQUIRED" ||
+        code === "INVALID_TOKEN" ||
+        code === "AUTH_REQUIRED" ||
+        message.toLowerCase().includes("admin key")
+      ) {
+        // Credential not accepted (wrong integration key, or an expired
+        // staff session): drop it and return to the locked state.
+        if (who.kind === "key") setAdminKey(null);
+        else setToken(null);
+        setIdentity(null);
+        resetConsoleData();
+        setLocked(true);
+        setError(
+          who.kind === "key"
+            ? "That integration key was not accepted. Please try again."
+            : "Your session has expired. Please sign in again.",
+        );
       } else {
         setError(message);
       }
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [resetConsoleData]);
 
   useEffect(() => {
     load();
   }, [load]);
 
-  function unlock(e: React.FormEvent) {
+  // Primary gate: staff email + password via the existing account login.
+  // The token is stored only after the role is verified as staff — a
+  // passenger account never unlocks the console (and its existing
+  // /account session is not overwritten by a failed attempt here).
+  async function signIn(e: React.FormEvent) {
     e.preventDefault();
+    setAuthBusy(true);
+    setAuthError(null);
+    setError(null);
+    try {
+      const data = await api<{ token: string; user: AuthUser }>("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ email: emailInput.trim(), password: passwordInput }),
+      });
+      if (!isStaffRole(data.user.role)) {
+        setAuthError("That account does not have staff access to the operations console.");
+        return;
+      }
+      setToken(data.token);
+      setPasswordInput("");
+      await load();
+    } catch (err) {
+      // Generic on purpose: never reveal whether the email exists or
+      // which part failed.
+      const code = (err as { code?: string }).code;
+      setAuthError(
+        code === "INVALID_CREDENTIALS"
+          ? "Email or password is incorrect. Please try again."
+          : "Could not sign in. Please try again.",
+      );
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  // Secondary gate: the shared integration key (break-glass /
+  // integrations), kept only for this browser tab.
+  function unlockWithKey(e: React.FormEvent) {
+    e.preventDefault();
+    setAuthError(null);
+    setError(null);
     setAdminKey(keyInput.trim());
     setKeyInput("");
     void load();
   }
 
+  // Sign out / lock: clear both credentials so the console is fully
+  // locked again (the staff token is shared with /account, so this
+  // signs the account out there too).
   function lock() {
+    setToken(null);
     setAdminKey(null);
-    setStats(null);
-    setFlights([]);
-    setBookings([]);
-    setAuditLogs([]);
-    setEmployees([]);
-    setEmployeesVisible(false);
-    setEmpWritable(false);
-    setEditingId(null);
-    setEmpNotice(null);
-    setEmpError(null);
-    setPassengers([]);
-    setSelectedPassenger(null);
-    setPassengerBookings(null);
-    setSupportTickets([]);
-    setSupportVisible(false);
-    setOpenSupport(null);
-    setDeliveryLog([]);
-    setCrmProfile(null);
-    setChartBookings([]);
-    setLoadedAt(null);
+    setIdentity(null);
+    setPasswordInput("");
+    setAuthError(null);
+    setError(null);
+    resetConsoleData();
     setLocked(true);
   }
 
@@ -453,10 +541,10 @@ export default function AdminConsole({ section }: { section: AdminSection }) {
   }
 
   // Note: conversation replies are posted from a signed-in staff
-  // account (the message endpoint is account-based), so this
-  // key-based dashboard offers the queue, the thread and status
-  // changes — the reply itself happens on the account page when a
-  // CSR is signed in there. Nothing here pretends otherwise.
+  // account (the message endpoint is account-based), so this console
+  // offers the queue, the thread and status changes — the reply itself
+  // happens on the account page when a CSR is signed in there (a staff
+  // sign-in here shares that session). Nothing here pretends otherwise.
   async function setSupportStatus(status: string) {
     if (!openSupport) return;
     setSupportError(null);
@@ -596,10 +684,24 @@ export default function AdminConsole({ section }: { section: AdminSection }) {
             <button type="button" className="btn btn-primary btn-sm" onClick={load} disabled={loading}>
               {loading ? "Refreshing…" : "↻ Refresh"}
             </button>
-            {!locked && (
-              <button type="button" className="btn btn-ghost btn-sm" onClick={lock}>
-                Lock
-              </button>
+            {!locked && identity?.kind === "staff" && (
+              <>
+                <span className={styles.mutedSm}>
+                  Signed in as {identity.user.firstName} {identity.user.lastName} (
+                  {identity.user.email} · {identity.user.role})
+                </span>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={lock}>
+                  Sign out
+                </button>
+              </>
+            )}
+            {!locked && identity?.kind === "key" && (
+              <>
+                <span className={styles.mutedSm}>Integration key session</span>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={lock}>
+                  Lock
+                </button>
+              </>
             )}
           </div>
         </div>
@@ -613,7 +715,7 @@ export default function AdminConsole({ section }: { section: AdminSection }) {
       </header>
 
       <div className={`notice notice-amber ${styles.noticeGap}`}>
-        Staff only — this console is protected by the admin key and role permissions. Card payments
+        Staff only — this console is protected by staff sign-in and role permissions. Card payments
         run in Flutterwave TEST mode (or the stub provider where configured), so “booked value” is
         the value of confirmed bookings, not collected revenue.
       </div>
@@ -621,26 +723,85 @@ export default function AdminConsole({ section }: { section: AdminSection }) {
       {error && <div className="error-box">{error}</div>}
 
       {locked && (
-        <form className={`panel ${styles.maxw520}`} onSubmit={unlock}>
-          <h2 className={styles.mt0}>🔒 Dashboard locked</h2>
-          <p className={styles.muted}>
-            Enter the admin key to view operations data. It is kept only for this browser tab.
-          </p>
-          <label className="field">
-            Admin key
-            <input
-              type="password"
-              value={keyInput}
-              onChange={(e) => setKeyInput(e.target.value)}
-              required
-              autoComplete="off"
-              placeholder="Admin API key"
-            />
-          </label>
-          <button type="submit" className={`btn btn-primary ${styles.mt1}`} disabled={loading}>
-            {loading ? "Checking…" : "Unlock dashboard"}
-          </button>
-        </form>
+        <div className={`panel ${styles.maxw520}`}>
+          {identity?.kind === "staff" ? (
+            <>
+              <h2 className={styles.mt0}>🔒 Console not available to this role</h2>
+              <p className={styles.muted}>
+                Signed in as {identity.user.firstName} {identity.user.lastName} (
+                {identity.user.email} · {identity.user.role}). This account cannot open the
+                operations console — sign out and use an account whose role includes console
+                access, or use the integration key below.
+              </p>
+              <button type="button" className="btn btn-ghost" onClick={lock}>
+                Sign out
+              </button>
+            </>
+          ) : (
+            <>
+              <h2 className={styles.mt0}>🔒 Staff sign in</h2>
+              <p className={styles.muted}>
+                Sign in with your staff email and password to view operations data. What you can
+                see and do follows your role&rsquo;s permissions.
+              </p>
+              {authError && <div className="error-box">{authError}</div>}
+              <form onSubmit={signIn}>
+                <label className="field">
+                  Staff email
+                  <input
+                    type="email"
+                    value={emailInput}
+                    onChange={(e) => setEmailInput(e.target.value)}
+                    required
+                    autoComplete="username"
+                    placeholder="you@skylineair.example"
+                  />
+                </label>
+                <label className="field">
+                  Password
+                  <input
+                    type="password"
+                    value={passwordInput}
+                    onChange={(e) => setPasswordInput(e.target.value)}
+                    required
+                    autoComplete="current-password"
+                    placeholder="Your staff password"
+                  />
+                </label>
+                <button
+                  type="submit"
+                  className={`btn btn-primary ${styles.mt1}`}
+                  disabled={authBusy || loading}
+                >
+                  {authBusy ? "Signing in…" : "Sign in"}
+                </button>
+              </form>
+            </>
+          )}
+          <details className={styles.mt1}>
+            <summary className={styles.muted}>Use an integration key instead</summary>
+            <p className={styles.muted}>
+              For integrations and break-glass access only. The key is kept only for this browser
+              tab.
+            </p>
+            <form onSubmit={unlockWithKey}>
+              <label className="field">
+                Integration key
+                <input
+                  type="password"
+                  value={keyInput}
+                  onChange={(e) => setKeyInput(e.target.value)}
+                  required
+                  autoComplete="off"
+                  placeholder="Admin API key"
+                />
+              </label>
+              <button type="submit" className={`btn btn-ghost ${styles.mt1}`} disabled={loading}>
+                {loading ? "Checking…" : "Unlock with key"}
+              </button>
+            </form>
+          </details>
+        </div>
       )}
 
       {loading && !stats && (

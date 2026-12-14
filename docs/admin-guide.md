@@ -9,14 +9,44 @@ go-live decision (payments, email), the guide says so plainly.
 - **Passengers** register/sign in at `/account` (email + password).
   Their bookings, tickets, inbox and support tickets live there.
 - **Staff** work in the **Operations dashboard** at `/admin`:
-  - The dashboard first asks for the **admin key** (kept only for the
-    browser tab). It is the break-glass credential set by the system
-    owner — treat it like a password; never share it in chat or email.
-  - Staff **accounts** (created in the dashboard, §3) sign in with
-    email + password and carry one of the 15 roles. What a signed-in
-    staff member sees is limited by their role's permissions —
-    sections they may not use are hidden, and the API refuses them
-    regardless of the UI.
+  - Sign in with your **staff email + password** — no API key needed.
+    Staff accounts (created in the dashboard, §3) carry one of the 15
+    roles; what a signed-in staff member sees is limited by their
+    role's permissions — sections they may not use are hidden, and the
+    API refuses them regardless of the UI. A passenger account cannot
+    open the console. The header shows who is signed in; **Sign out**
+    clears the session.
+  - The shared **admin integration key** remains as a secondary,
+    collapsed option on the sign-in screen ("Use an integration key
+    instead"), kept only for the browser tab. It is the break-glass /
+    integration credential set by the system owner — treat it like a
+    password; never share it in chat or email.
+
+### First administrator (one-time setup)
+
+The very first Super Administrator is created from environment
+variables on the **backend** service (e.g. Render → backend service →
+Environment), never from code:
+
+| Variable | Meaning |
+|---|---|
+| `INITIAL_ADMIN_EMAIL` | Email for the first administrator (use lower case; sign in with exactly this address) |
+| `INITIAL_ADMIN_PASSWORD` | Their password, at least 12 characters. Stored only as a bcrypt hash; never logged |
+| `INITIAL_ADMIN_FIRST_NAME` / `INITIAL_ADMIN_LAST_NAME` | Optional display name for a newly created account (defaults "Skyline Administrator") |
+| `INITIAL_ADMIN_RESET_PASSWORD` | Optional. Only when `true` does a restart replace an **existing** account's password with `INITIAL_ADMIN_PASSWORD` |
+
+Set `INITIAL_ADMIN_EMAIL` + `INITIAL_ADMIN_PASSWORD`, restart/redeploy
+the backend, then sign in at `/admin` with that email and password.
+On start the backend creates the account (or promotes the existing
+account with that email) to Super Administrator and logs the outcome
+without the password. An existing account's password is **not**
+changed unless `INITIAL_ADMIN_RESET_PASSWORD=true` — that is also the
+recovery path if the administrator password is ever lost (set the
+variables again with the reset flag, restart, sign in). While the
+variables stay set, every restart re-asserts the Super Administrator
+role for that email, so **remove `INITIAL_ADMIN_EMAIL` and
+`INITIAL_ADMIN_PASSWORD` after the first successful sign-in** and
+create any further staff accounts from the dashboard (§3).
 - Roles (spec §5): Super Administrator, Administrator, Operations
   Manager, Flight Operations Officer, Airport Manager, Check-in
   Officer, Boarding Officer, Fleet Manager, Maintenance Personnel,
@@ -26,9 +56,10 @@ go-live decision (payments, email), the guide says so plainly.
 ## 2. Operations console (`/admin`)
 
 The console has a dark sidebar (a scrollable strip on mobile) with a
-bookmarkable sub-route per module. Every route asks for the admin key
-first if the tab does not hold one yet; the key is kept only for the
-browser tab, so moving between sections never re-asks.
+bookmarkable sub-route per module. Every route asks for staff sign-in
+first if the browser does not hold a staff session yet (the
+integration key, if used instead, is kept only for the browser tab),
+so moving between sections never re-asks.
 
 | Route | What is there |
 |---|---|
@@ -167,8 +198,9 @@ Managed from the dashboard's operations sections (needs
 
 ## 10. If something goes wrong
 
-- Dashboard locked out: the admin key lives with the system owner;
-  there is no self-service reset.
+- Dashboard locked out: there is no self-service password reset. The
+  system owner recovers access with the `INITIAL_ADMIN_*` environment
+  variables (§1, "First administrator") or the integration key.
 - Payments look stuck PENDING: check the Finance view — if the
   provider reads STUB, no gateway is configured (go-live gate, see
   `docs/production-checklist.md`); if PAYSTACK, use the booking's

@@ -350,9 +350,12 @@ export async function fetchBoardingPass(
 }
 
 // --- Phase 3 client session state -----------------------------------------
-// Passenger JWT lives in localStorage (survives restarts); the admin key
-// lives in sessionStorage only (gone when the tab closes) and is never
-// baked into the build — staff type it into the /admin gate.
+// The account JWT (passenger or staff — same token, role inside) lives
+// in localStorage (survives restarts); staff sign in at the /admin gate
+// with email + password and the token is stored here via setToken. The
+// admin integration key lives in sessionStorage only (gone when the tab
+// closes) and is never baked into the build — it remains a secondary
+// option at the /admin gate for integrations/break-glass use.
 const TOKEN_KEY = "skyline-token";
 const ADMIN_KEY = "skyline-admin-key";
 
@@ -452,6 +455,15 @@ export const STAFF_ROLES = [
   "PILOT",
   "CABIN_CREW",
 ] as const;
+
+// True for every staff role (anything but PASSENGER), including the
+// legacy "ADMIN" alias the backend resolves to ADMINISTRATOR
+// (backend/src/rbac.ts canonicalRole). Used by the /admin gate to
+// verify a signed-in account is staff before unlocking; the API still
+// enforces each permission server-side on every request.
+export function isStaffRole(role: string | null | undefined): boolean {
+  return role === "ADMIN" || (STAFF_ROLES as readonly string[]).includes(role ?? "");
+}
 
 // The nine staff categories named in spec Module I
 // (backend/src/employees.ts EMPLOYEE_CATEGORIES).
