@@ -33,9 +33,10 @@ import {
   setToken,
 } from "../../lib/api";
 import { HERO_IMAGE } from "../../lib/images";
-import OpsSections from "./ops";
-import FinanceSection from "./finance";
-import AnalyticsSection from "./analytics";
+import dynamic from "next/dynamic";
+const OpsSections = dynamic(() => import("./ops"), { loading: () => <div className="skeleton" /> });
+const FinanceSection = dynamic(() => import("./finance"), { loading: () => <div className="skeleton" /> });
+const AnalyticsSection = dynamic(() => import("./analytics"), { loading: () => <div className="skeleton" /> });
 
 function statusBadge(status: string) {
   const cls =

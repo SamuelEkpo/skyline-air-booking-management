@@ -288,7 +288,7 @@ export default function AccountPage() {
         <div className={styles.authLayout}>
           <div className={styles.authVisual}>
             {/* eslint-disable-next-line @next/next/no-img-element -- SVG illustration asset */}
-            <img className={styles.authVisualImg} src={HERO_IMAGE.src} alt={HERO_IMAGE.alt} width={1200} height={900} decoding="async" />
+            <img className={styles.authVisualImg} src={HERO_IMAGE.src} alt={HERO_IMAGE.alt} width={1200} height={900} decoding="async" fetchPriority="high" />
             <div className={styles.authVisualCopy}>
               <h2 className="display">
                 Your trips, <span>one place.</span>
